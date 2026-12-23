@@ -23,6 +23,12 @@
     rules: [],
     templates: [],
     sqlAssertions: [],
+    projects: [],
+    breakdowns: [],
+    currentBreakdown: null,
+    activeBreakdownSubView: 'library',
+    activeBreakdownDisplayMode: 'tree',
+    breakdownChartInstance: null,
     searchKeywords: [],
     executions: [],
     issues: [],
@@ -51,8 +57,8 @@
         this.initVocabulary();
         this.renderDatalists();
 
-        // Setup PDF.js worker locally
-        if (window.pdfjsLib) {
+        // Setup PDF.js worker locally (preserve pre-configured Blob URL in single-file mode)
+        if (window.pdfjsLib && !window.pdfjsLib.GlobalWorkerOptions.workerSrc) {
           window.pdfjsLib.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js';
         }
 
@@ -351,11 +357,14 @@
       const b = Object.assign({}, (profile && profile.branding) || {}, this.config.branding || {});
       const root = document.documentElement;
 
+      const isDark = root.getAttribute('data-theme') === 'dark';
       if (b.primaryColor) root.style.setProperty('--primary-color', b.primaryColor);
       if (b.secondaryColor) root.style.setProperty('--secondary-color', b.secondaryColor);
       if (b.accentColor) root.style.setProperty('--accent-color', b.accentColor);
-      if (b.backgroundColor) root.style.setProperty('--bg-color', b.backgroundColor);
-      if (b.textColor) root.style.setProperty('--text-color', b.textColor);
+      if (!isDark) {
+        if (b.backgroundColor) root.style.setProperty('--bg-color', b.backgroundColor);
+        if (b.textColor) root.style.setProperty('--text-color', b.textColor);
+      }
       if (b.fontFamily) root.style.setProperty('--font-family', b.fontFamily);
 
       // App name in header & sidebar
@@ -373,6 +382,17 @@
         profileSelect.value = this.getActiveProfileKey();
       }
 
+      // Helper to resolve default logo/favicon paths to inline data URI in single-file mode
+      const resolveInlineAsset = (p) => {
+        if (window.DQD_INLINE_LOGO_DATA_URL) {
+          const clean = String(p || '').trim();
+          if (!clean || clean === './assets/logo.png' || clean === 'assets/logo.png') {
+            return window.DQD_INLINE_LOGO_DATA_URL;
+          }
+        }
+        return p;
+      };
+
       // Logo visibility and path
       const logoEl = document.getElementById('sidebar-logo-img');
       if (logoEl) {
@@ -380,12 +400,13 @@
           logoEl.style.display = 'none';
         } else {
           logoEl.style.display = 'block';
-          if (b.logoPath) logoEl.src = b.logoPath;
+          const logoSrc = resolveInlineAsset(b.logoPath || 'assets/logo.png');
+          if (logoSrc) logoEl.src = logoSrc;
         }
       }
 
       // Favicon from config (matching logo coming from config)
-      const faviconHref = b.faviconPath || b.logoPath || 'assets/logo.png';
+      const faviconHref = resolveInlineAsset(b.faviconPath || b.logoPath || 'assets/logo.png');
       let faviconEl = document.getElementById('app-favicon');
       if (!faviconEl) {
         faviconEl = document.querySelector("link[rel*='icon']");
@@ -398,11 +419,11 @@
       }
       if (faviconHref) {
         faviconEl.href = faviconHref;
-        if (faviconHref.endsWith('.png')) {
+        if (faviconHref.endsWith('.png') || faviconHref.startsWith('data:image/png')) {
           faviconEl.type = 'image/png';
-        } else if (faviconHref.endsWith('.ico')) {
+        } else if (faviconHref.endsWith('.ico') || faviconHref.startsWith('data:image/x-icon')) {
           faviconEl.type = 'image/x-icon';
-        } else if (faviconHref.endsWith('.svg')) {
+        } else if (faviconHref.endsWith('.svg') || faviconHref.startsWith('data:image/svg+xml')) {
           faviconEl.type = 'image/svg+xml';
         }
       }
@@ -516,10 +537,15 @@
       addUnique('dialects', doc.sqlDialect);
 
       if (doc.dataSource) {
-        addUnique('systems', doc.dataSource.system);
+        if (doc.dataSource.system) addUnique('systems', doc.dataSource.system);
         addUnique('catalogs', doc.dataSource.catalog);
         addUnique('schemas', doc.dataSource.schema);
         (doc.dataSource.tables || []).forEach(t => addUnique('tables', t));
+        (doc.dataSource.tableEntries || []).forEach(e => {
+          if (e.catalog) addUnique('catalogs', e.catalog);
+          if (e.schema) addUnique('schemas', e.schema);
+          if (e.table) addUnique('tables', e.table);
+        });
         (doc.dataSource.mappings || []).forEach(m => {
           addUnique('dataTypes', m.dataType);
           addUnique('transformRules', m.rule);
@@ -580,7 +606,7 @@
         this.showToast(`Imported ${count} new unique autocomplete value(s) from .txt`, 'success');
         if (this.currentView === 'settings') this.navigateTo('settings');
       } catch (err) {
-        alert('Error importing vocabulary .txt: ' + err.message);
+        this.showToast('Error importing vocabulary .txt: ' + err.message, 'error');
       }
     },
 
@@ -771,11 +797,11 @@
           return;
         }
 
-        const request = window.indexedDB.open('DQD_Database_v1', 3);
+        const request = window.indexedDB.open('DQD_Database_v1', 5);
 
         request.onupgradeneeded = (e) => {
           const db = e.target.result;
-          const stores = ['documents', 'rules', 'templates', 'executions', 'issues', 'audit', 'settings', 'sql_assertions'];
+          const stores = ['documents', 'rules', 'templates', 'executions', 'issues', 'audit', 'settings', 'sql_assertions', 'breakdowns', 'projects'];
           stores.forEach(s => {
             if (!db.objectStoreNames.contains(s)) {
               if (s === 'audit') {
@@ -853,6 +879,26 @@
           req.onerror = (e) => reject(e);
         } catch (e) {
           this.fallbackDelete(storeName, id);
+          resolve();
+        }
+      });
+    },
+
+    dbClear(storeName) {
+      return new Promise((resolve, reject) => {
+        if (!this.db) {
+          try { localStorage.removeItem('DQD_STORE_' + storeName); } catch (_) {}
+          resolve();
+          return;
+        }
+        try {
+          const tx = this.db.transaction(storeName, 'readwrite');
+          const store = tx.objectStore(storeName);
+          const req = store.clear();
+          req.onsuccess = () => resolve();
+          req.onerror = (e) => reject(e);
+        } catch (e) {
+          try { localStorage.removeItem('DQD_STORE_' + storeName); } catch (_) {}
           resolve();
         }
       });
@@ -938,6 +984,11 @@
 
       // 2. Templates (Clean slate: remove all default templates, keep user-created custom templates)
       this.templates = await this.dbGetAll('templates');
+      try {
+        this.projects = (await this.dbGetAll('projects')) || [];
+      } catch (e) {
+        this.projects = [];
+      }
       const cleanTplKey = 'DQD_REMOVED_DEFAULT_TEMPLATES_V2';
       if (!localStorage.getItem(cleanTplKey)) {
         const customTemplates = [];
@@ -1076,8 +1127,15 @@
         }
       }
 
+      // 6b. Universal Breakdowns Studio -> Auto-migrate into Unified Documents
+      this.breakdowns = await this.dbGetAll('breakdowns');
+      if (!Array.isArray(this.breakdowns)) this.breakdowns = [];
+      if (typeof this.migrateLegacyBreakdownsToDocuments === 'function') {
+        await this.migrateLegacyBreakdownsToDocuments();
+      }
+
       // 7. Universal Header Search Keywords Catalog
-      let defaultKeywords = window.DQD_DEFAULT_SEARCH_KEYWORDS || [];
+      let defaultKeywords = window.DQD_SEARCH_KEYWORDS || window.DQD_DEFAULT_SEARCH_KEYWORDS || [];
       if (defaultKeywords.length === 0) {
         defaultKeywords = await this.fetchJsonOrDefault('search_keywords.json', []);
       }
@@ -1085,6 +1143,9 @@
     },
 
     async fetchJsonOrDefault(path, defaultVal) {
+      if (window.DQD_SINGLE_FILE_MODE) {
+        return defaultVal;
+      }
       try {
         const resp = await fetch(path);
         if (resp.ok) {
@@ -1187,17 +1248,18 @@
         'dashboard': ['Dashboard', profile.subtitle || 'Quality Metrics & Workspace Overview'],
         'how-to-use': ['How To Use', 'Multi-Discipline Engineering Guides & Platform Manual'],
         'documents': ['Document Library', `Manage ${profile.name} Documents & Specifications`],
+        'projects': ['Projects & Collections', 'Organize Documents, Breakdowns, Tags & Selective Project Packs'],
+        'action-tracker': ['Action Tracker', 'Cross-Document Breakdown Actions, Owners & Upcoming Dates'],
         'users': ['User & Team Directory', 'Explore Documents by Assigned Team Members and Author Attribution'],
         'editor': [this.currentDoc && this.currentDoc.id ? 'Edit Document' : 'Create New Document', `Author ${profile.label} Specification, Mappings & Logic`],
+        'breakdown-studio': ['Breakdown Generator', 'Universal Modular Breakdown Studio — Build, Edit, Import & Export PDF Breakdowns'],
         'templates': ['Document Templates', `Standardized Templates for ${profile.label}`],
-        'rules': [profile.key === 'data_analysis' ? 'Metric Catalog' : (profile.key === 'data_engineering' ? 'Pipeline Tasks & Criteria' : (profile.key === 'data_modelling' ? 'Entities & Schema Catalog' : 'Validation Rules Catalog')), `${profile.name} Specifications, Criteria & Logic`],
         'sql-library': ['SQL Library & Workbench', `${profile.name} Queries Across Supported Dialects`],
-        'executions': [profile.key === 'data_analysis' ? 'Analysis Execution Logs' : (profile.key === 'data_engineering' ? 'Pipeline Runs & Latency' : (profile.key === 'data_modelling' ? 'Model Review Executions' : 'Test Executions')), 'Execution Logs, Records & Measurements'],
-        'issues': ['Issues & Remediation Tracker', 'Triage Root Causes, CAPA & Corrective Actions'],
         'file-search': ['Local File & Filesystem Search', 'Search Saved Documents & Local System Folders'],
         'pdf-import': ['PDF Import & Auto Field Mapping', 'Extract Text & Heuristic Recognition into Fields'],
         'dbt-import': ['dbt Artifacts Import', 'Parse manifest.json, run_results & catalog.json'],
-        'scorecards': ['Quality Scorecards', 'Enterprise Health Dimensions & Defect Ratios'],
+        'scorecards': ['Workspace Analytics', 'Documents, Projects, Breakdown Actions, Tables & SQL Usage'],
+        'analytics': ['Workspace Analytics', 'Documents, Projects, Breakdown Actions, Tables & SQL Usage'],
         'approvals': ['Approvals & Governance', 'Review Workflow, Sign-Offs & Change Controls'],
         'audit': ['Audit History', 'Local Browser Activity Log & Change Trails'],
         'settings': ['Settings & Configuration', 'Branding, Field Requirements & Portable Export']
@@ -1221,26 +1283,50 @@
         case 'documents':
           this.renderDocuments(container);
           break;
+        case 'projects':
+          this.renderProjects?.(container);
+          break;
+        case 'action-tracker':
+          this.renderActionTracker?.(container);
+          break;
         case 'users':
           this.renderUserDirectory(container);
           break;
         case 'editor':
           this.renderEditor(container, params);
           break;
+        case 'breakdown-studio':
+          if (params && params.legacyStandalone && typeof this.renderBreakdownStudio === 'function') {
+            this.renderBreakdownStudio(container, params);
+          } else if (params && params.subView === 'library') {
+            this.activeDocModeFilter = 'breakdown';
+            this.currentView = 'documents';
+            this.renderDocuments(container);
+          } else {
+            const mode = (params && params.createMode) || 'wbs';
+            if (params && params.subView === 'studio' && this.currentDoc && (this.currentDoc.docMode === 'breakdown' || this.currentDoc.docMode === 'hybrid')) {
+              this.currentEditorTab = this.currentEditorTab || 'tab-breakdown';
+            } else if (typeof this.createUnifiedDocument === 'function') {
+              this.currentDoc = this.createUnifiedDocument('breakdown', mode);
+              this.currentEditorTab = 'tab-breakdown';
+            }
+            this.currentView = 'editor';
+            document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
+            document.getElementById('nav-editor')?.classList.add('active');
+            this.renderEditor(container, { docMode: 'breakdown', createMode: mode, activeTab: 'tab-breakdown' });
+          }
+          break;
         case 'templates':
           this.renderTemplates(container);
-          break;
-        case 'rules':
-          this.renderRules(container);
           break;
         case 'sql-library':
           this.renderSqlLibrary(container);
           break;
+        case 'rules':
         case 'executions':
-          this.renderExecutions(container);
-          break;
         case 'issues':
-          this.renderIssues(container);
+          this.currentView = 'dashboard';
+          this.renderDashboard(container);
           break;
         case 'file-search':
           this.renderFileSearch(container);
@@ -1252,6 +1338,7 @@
           this.renderDbtImport(container);
           break;
         case 'scorecards':
+        case 'analytics':
           this.renderScorecards(container);
           break;
         case 'approvals':
@@ -1272,22 +1359,43 @@
       const docCount = document.getElementById('badge-doc-count');
       if (docCount) docCount.textContent = this.documents.length;
 
+      const projBadge = document.getElementById('badge-projects-count');
+      if (projBadge) projBadge.textContent = Array.isArray(this.projects) ? this.projects.length : 0;
+
+      const actionsBadge = document.getElementById('badge-actions-count');
+      if (actionsBadge) {
+        const actionTotal = typeof this.collectAllBreakdownActions === 'function'
+          ? this.collectAllBreakdownActions().length
+          : 0;
+        actionsBadge.textContent = actionTotal;
+      }
+
       const usersBadge = document.getElementById('badge-users-count');
       if (usersBadge) usersBadge.textContent = Object.keys(this.getAllUserStatistics()).length;
-
-      const ruleCount = document.getElementById('badge-rules-count');
-      if (ruleCount) ruleCount.textContent = this.rules.length;
-
-      const issueCount = document.getElementById('badge-issues-count');
-      if (issueCount) {
-        const openCount = this.issues.filter(i => i.status !== 'Resolved' && i.status !== 'Closed').length;
-        issueCount.textContent = openCount;
-      }
 
       const sqlBadge = document.getElementById('badge-sql-library-count');
       if (sqlBadge) {
         sqlBadge.textContent = this.sqlAssertions ? this.sqlAssertions.length : 0;
       }
+
+      const brkBadge = document.getElementById('badge-breakdowns-count');
+      if (brkBadge) {
+        brkBadge.textContent = Array.isArray(this.breakdowns) ? this.breakdowns.length : 0;
+      }
+
+      const bellBadge = document.getElementById('badge-audit-bell');
+      if (bellBadge) {
+        const recentCount = Array.isArray(this.auditLogs) ? Math.min(99, this.auditLogs.length) : 0;
+        bellBadge.textContent = recentCount;
+        bellBadge.style.display = recentCount > 0 ? 'inline-flex' : 'none';
+      }
+
+      const uInfo = typeof this.getUserInfo === 'function' ? this.getUserInfo() : {};
+      const displayName = (uInfo && uInfo.username) ? uInfo.username : 'Workspace';
+      const userNameEl = document.getElementById('topbar-user-name');
+      if (userNameEl) userNameEl.textContent = displayName;
+      const avatarEl = document.getElementById('topbar-user-initial');
+      if (avatarEl) avatarEl.textContent = displayName.trim().charAt(0).toUpperCase() || 'W';
     },
 
     // ====================================================================
@@ -1366,7 +1474,8 @@
             searchDropdown.style.display = 'none';
             const q = searchInput.value.trim();
             if (q) {
-              this.showFullSearchResultsModal(q);
+              if (typeof this.openDeepSearchModal === 'function') this.openDeepSearchModal(q);
+              else this.showFullSearchResultsModal(q);
             }
           } else if (e.key === 'Escape') {
             searchDropdown.style.display = 'none';
@@ -1388,6 +1497,9 @@
       document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
           this.closeAllEditorDropdowns();
+        } else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'F' || e.key === 'f')) {
+          e.preventDefault();
+          this.openDeepSearchModal?.('');
         }
       });
 
@@ -1413,15 +1525,41 @@
         if (e.target.id === 'app-modal') this.closeModal();
       });
 
-      // Keyboard shortcuts
-      window.addEventListener('keydown', (e) => {
-        if ((e.ctrlKey || e.metaKey) && e.key === 's') {
-          if (this.currentView === 'editor') {
-            e.preventDefault();
-            this.saveCurrentDocument();
-          }
+      // Theme Toggle (Light / Dark)
+      const savedTheme = localStorage.getItem('dqd_theme') || 'light';
+      document.documentElement.setAttribute('data-theme', savedTheme);
+      document.getElementById('btn-toggle-theme')?.addEventListener('click', () => {
+        const cur = document.documentElement.getAttribute('data-theme') === 'dark' ? 'dark' : 'light';
+        const next = cur === 'dark' ? 'light' : 'dark';
+        document.documentElement.setAttribute('data-theme', next);
+        try { localStorage.setItem('dqd_theme', next); } catch (e) {}
+        if (next === 'light') {
+          this.applyBranding();
+        } else {
+          document.documentElement.style.removeProperty('--bg-color');
+          document.documentElement.style.removeProperty('--text-color');
+        }
+        this.showToast(`Switched to ${next === 'dark' ? 'Dark' : 'Light'} mode`, 'info');
+      });
+
+      // Topbar Notification Bell, Profile Pill & Sidebar Promo Quick Guide
+      document.getElementById('btn-topbar-notifications')?.addEventListener('click', () => this.navigateTo('audit'));
+      document.getElementById('btn-topbar-profile')?.addEventListener('click', () => this.navigateTo('settings'));
+      document.getElementById('btn-sidebar-quick-guide')?.addEventListener('click', () => this.navigateTo('how-to-use'));
+
+      // Delegated click handlers (replaces legacy inline onclick attributes)
+      document.addEventListener('click', (e) => {
+        const ssThumb = e.target.closest('.screenshot-thumb-box[data-action="view-screenshot"]');
+        if (ssThumb && ssThumb.dataset.id) {
+          this.viewScreenshotModal(ssThumb.dataset.id);
+          return;
         }
       });
+
+      // Enhancements hook (Command Palette, Ctrl+S, Ctrl+Z, Esc, Autosave)
+      if (typeof this.initWorkspaceEnhancements === 'function') {
+        this.initWorkspaceEnhancements();
+      }
     },
 
     initSidebarToggle() {
@@ -1564,302 +1702,270 @@
     // ====================================================================
 
     renderDashboard(container) {
+      const profile = this.getActiveProfile();
+      const profileKey = this.getActiveProfileKey() || 'data_analysis';
+      const profileName = profile ? profile.name : 'Data Analysis';
+
       const docCount = this.documents.length;
-      const allTeams = this.getAllTeams();
-      const teamCount = allTeams.length;
-      const allUsersMap = this.getAllUserStatistics();
-      const userCount = Object.keys(allUsersMap).length;
-      const ruleCount = this.rules.length;
-      const execCount = this.executions.length;
-      const passedCount = this.executions.filter(e => e.status === 'PASSED').length;
-      const failedCount = this.executions.filter(e => e.status === 'FAILED').length;
-      const warningCount = this.executions.filter(e => e.status === 'WARNING').length;
-      const passRate = execCount > 0 ? ((passedCount / execCount) * 100).toFixed(1) : '100.0';
-      const openIssues = this.issues.filter(i => i.status !== 'Resolved' && i.status !== 'Closed').length;
-      const criticalIssues = this.issues.filter(i => i.severity === 'Critical' && i.status !== 'Resolved' && i.status !== 'Closed').length;
+      const brkCount = Array.isArray(this.breakdowns) ? this.breakdowns.length : 0;
+      const sqlCount = Array.isArray(this.sqlAssertions) ? this.sqlAssertions.length : 0;
+      const userCount = (() => {
+        const set = new Set();
+        (this.documents || []).forEach(d => {
+          if (d && d.owner && String(d.owner).trim()) set.add(String(d.owner).trim().toLowerCase());
+          if (d && Array.isArray(d.usernames)) {
+            d.usernames.forEach(u => { if (u && String(u).trim()) set.add(String(u).trim().toLowerCase()); });
+          }
+        });
+        return set.size;
+      })();
 
-      const approvedDocs = this.documents.filter(d => (d.status || '').toLowerCase() === 'approved').length;
-      const inReviewDocs = this.documents.filter(d => (d.status || '').toLowerCase() === 'in review' || (d.status || '').toLowerCase() === 'review').length;
-      const draftDocs = this.documents.filter(d => (d.status || '').toLowerCase() === 'draft' || !d.status).length;
+      const hubTemplates = [
+        {
+          id: 'analytics_report',
+          title: 'Analytics Report',
+          desc: 'Comprehensive data analysis report with insights and charts.',
+          icon: '📊',
+          color: 'indigo',
+          used: 'Template',
+          docType: 'Data Analysis Report',
+          profile: 'data_analysis',
+          validationType: 'KPI & Metric Analysis',
+          defaultTitle: 'Q4 Analytics Report',
+          defaultDesc: 'Detailed analysis of performance metrics with key insights and recommendations.'
+        },
+        {
+          id: 'quality_spec',
+          title: 'Quality Specification',
+          desc: 'Data quality rules, thresholds and validation specification.',
+          icon: '🛡️',
+          color: 'emerald',
+          used: 'Template',
+          docType: 'Data Quality Validation Rules',
+          profile: 'data_quality',
+          validationType: 'Model Validation',
+          defaultTitle: 'Data Quality Spec - Customers',
+          defaultDesc: 'Completeness, uniqueness, and freshness validation rules for core tables.'
+        },
+        {
+          id: 'business_report',
+          title: 'Business Report',
+          desc: 'Business intelligence report with executive KPI metrics.',
+          icon: '📄',
+          color: 'amber',
+          used: 'Template',
+          docType: 'Executive BI Summary',
+          profile: 'data_analysis',
+          validationType: 'Business Report',
+          defaultTitle: 'Business Intelligence Overview',
+          defaultDesc: 'Executive summary covering domain KPIs, trends, and operational actions.'
+        },
+        {
+          id: 'governance_policy',
+          title: 'Governance Policy',
+          desc: 'Data governance, ownership and compliance specification.',
+          icon: '📋',
+          color: 'blue',
+          used: 'Template',
+          docType: 'Governance & Compliance Policy',
+          profile: 'data_modelling',
+          validationType: 'Governance Policy',
+          defaultTitle: 'Data Governance Policy',
+          defaultDesc: 'Lineage ownership, retention rules, PII masking, and sign-off controls.'
+        },
+        {
+          id: 'breakdown_doc',
+          title: 'Breakdown Document',
+          desc: 'Modular WBS, pipeline or KPI breakdown with editable PDF.',
+          icon: '🧩',
+          color: 'violet',
+          used: `${brkCount} saved`,
+          isBreakdown: true,
+          breakdownMode: profileKey === 'data_engineering' ? 'pipeline' : (profileKey === 'data_analysis' ? 'kpi_rca' : 'wbs'),
+          profile: profileKey,
+          defaultTitle: 'Initiative Work Breakdown',
+          defaultDesc: 'Hierarchical breakdown with owners, action types, dates, and editable PDF export.'
+        },
+        {
+          id: 'analysis_summary',
+          title: 'Analysis Summary',
+          desc: 'Quick analysis summary with SQL evidence & key findings.',
+          icon: '📈',
+          color: 'emerald',
+          used: 'Template',
+          docType: 'Analysis Summary',
+          profile: 'data_analysis',
+          validationType: 'Ad-hoc Analysis',
+          defaultTitle: 'KPI Variance Summary',
+          defaultDesc: 'Concise findings with query snippets, root-cause drivers, and caveats.'
+        },
+        {
+          id: 'validation_report',
+          title: 'Validation Report',
+          desc: 'Data validation test results, SQL checks & sign-offs.',
+          icon: '✅',
+          color: 'amber',
+          used: 'Template',
+          docType: 'Test Execution Summary',
+          profile: 'data_quality',
+          validationType: 'Table Validation',
+          defaultTitle: 'Table Validation Report',
+          defaultDesc: 'Reconciliation results, defect thresholds, and remediation notes.'
+        },
+        {
+          id: 'custom_doc',
+          title: 'Custom Document',
+          desc: 'Start cleanly from scratch with custom configuration.',
+          icon: '⋯',
+          color: 'slate',
+          used: 'Blank',
+          docType: 'Custom Technical Specification',
+          profile: profileKey,
+          validationType: 'Model Validation',
+          defaultTitle: '',
+          defaultDesc: ''
+        }
+      ];
 
-      // Dimension breakdown
-      const dimCounts = {};
-      this.rules.forEach(r => {
-        const d = r.dimension || 'Other';
-        dimCounts[d] = (dimCounts[d] || 0) + 1;
+      // Include Custom Reusable Templates (#8) saved by user
+      const customHubTemplates = (Array.isArray(this.templates) ? this.templates : [])
+        .filter(t => t && t.isCustom)
+        .map(t => ({
+          id: t.id,
+          title: t.name || 'Custom Template',
+          desc: t.description || 'Reusable custom workspace template.',
+          icon: t.icon || '⭐',
+          color: t.color || 'indigo',
+          used: 'Custom',
+          docType: t.documentType || 'Custom Technical Specification',
+          profile: t.teamProfile || profileKey,
+          validationType: t.validationType || '',
+          isCustom: true,
+          isBreakdown: t.docMode === 'breakdown',
+          breakdownMode: t.breakdownMode || 'wbs',
+          customTemplateRef: t,
+          defaultTitle: '',
+          defaultDesc: t.description || ''
+        }));
+      hubTemplates.push(...customHubTemplates);
+
+      // Reorder Document Templates based on active profile type
+      const profileTemplateOrder = {
+        data_analysis: ['analytics_report', 'analysis_summary', 'business_report', 'breakdown_doc', 'quality_spec', 'validation_report', 'governance_policy', 'custom_doc'],
+        data_quality: ['quality_spec', 'validation_report', 'breakdown_doc', 'governance_policy', 'analytics_report', 'analysis_summary', 'business_report', 'custom_doc'],
+        data_engineering: ['breakdown_doc', 'quality_spec', 'validation_report', 'governance_policy', 'analytics_report', 'analysis_summary', 'business_report', 'custom_doc'],
+        data_modelling: ['governance_policy', 'quality_spec', 'breakdown_doc', 'validation_report', 'analytics_report', 'business_report', 'analysis_summary', 'custom_doc']
+      };
+      const orderList = profileTemplateOrder[profileKey] || profileTemplateOrder.data_analysis;
+      hubTemplates.sort((a, b) => {
+        const ia = orderList.indexOf(a.id);
+        const ib = orderList.indexOf(b.id);
+        if (ia !== -1 && ib !== -1) return ia - ib;
+        if (ia !== -1 && ib === -1) return (b.isCustom && b.profile === profileKey && ia >= 1) ? 1 : -1;
+        if (ia === -1 && ib !== -1) return (a.isCustom && a.profile === profileKey && ib >= 1) ? -1 : 1;
+        const am = a.profile === profileKey ? 0 : 1;
+        const bm = b.profile === profileKey ? 0 : 1;
+        return am - bm;
       });
 
-      const profile = this.getActiveProfile();
-      const profileName = profile ? profile.name : 'Data Quality';
+      if (this._hubLastProfileKey !== profileKey) {
+        this._hubLastProfileKey = profileKey;
+        this._hubSelectedTplId = hubTemplates[0].id;
+      }
 
-      container.innerHTML = `
-        <div class="dash-container">
-          <!-- 1. Executive Workspace Hero Banner -->
-          <div class="dash-hero">
-            <div class="dash-hero-content">
-              <div class="dash-hero-badge">
-                <span class="dash-hero-badge-dot"></span>
-                <span>${this.escapeHtml(profileName)} Command Center</span>
-                <span style="opacity: 0.4;">•</span>
-                <span style="color: var(--text-muted); font-weight: 500;">Offline Engine Standalone</span>
-              </div>
-              <h1 class="dash-hero-title">Welcome to your ${this.escapeHtml(profileName)} Hub</h1>
-              <p class="dash-hero-desc">
-                Unified technical specifications, automated validation rules, SQL logic, and team governance — 100% offline and browser-native.
-              </p>
-            </div>
-            <div class="dash-hero-actions">
-              <button class="btn btn-outline" id="dash-hero-btn-templates" style="padding: 10px 16px; font-weight: 600; background: #FFFFFF;">
-                <span>📋</span> Use Template
-              </button>
-              <button class="btn btn-primary" id="dash-hero-btn-new-doc" style="padding: 10px 18px; font-weight: 700;">
-                <span>➕</span> New Document
-              </button>
-            </div>
-          </div>
+      let selectedTplId = this._hubSelectedTplId || hubTemplates[0].id;
+      if (!hubTemplates.some(t => t.id === selectedTplId)) selectedTplId = hubTemplates[0].id;
+      let activeHubTab = this._hubActiveTab || 'templates';
+      if (activeHubTab === 'metrics') activeHubTab = 'templates';
+      let hubViewMode = this._hubViewMode || 'cards';
+      let inspectorTab = this._hubInspectorTab || 'configure';
+      const inspectorOpen = Boolean(this._hubInspectorOpen);
 
-          <!-- 2. Refined KPI Metric Cards (Grid of 4) -->
-          <div class="grid-cols-4">
-            <!-- Card 1: Documents -->
-            <div class="dash-metric-card" id="dash-tile-docs" title="Explore all specifications and documents">
-              <div class="dash-metric-header">
-                <div class="dash-metric-icon" style="background: rgba(31,78,121,0.12); color: var(--primary-color);">📑</div>
-                <span class="dash-metric-trend" style="background: rgba(31,78,121,0.08); color: var(--primary-color);">Specifications</span>
-              </div>
-              <div class="dash-metric-body">
-                <div class="dash-metric-number">${docCount}</div>
-                <div class="dash-metric-title">Total Documents</div>
-              </div>
-              <div class="dash-metric-footer">
-                <span style="color: var(--status-passed); font-weight: 700;">● ${approvedDocs}</span> Approved
-                <span style="opacity: 0.4;">•</span>
-                <span style="color: var(--status-warning); font-weight: 700;">● ${inReviewDocs}</span> In Review
-                <span style="opacity: 0.4;">•</span>
-                <span>${draftDocs} Drafts</span>
-              </div>
-            </div>
-
-            <!-- Card 2: Pass Rate & Executions -->
-            <div class="dash-metric-card" id="dash-tile-executions" title="View test executions and run history">
-              <div class="dash-metric-header">
-                <div class="dash-metric-icon" style="background: rgba(16,185,129,0.12); color: var(--status-passed);">⚡</div>
-                <span class="dash-metric-trend" style="background: var(--status-passed-bg); color: var(--status-passed);">${passedCount}/${execCount || 0} Passed</span>
-              </div>
-              <div class="dash-metric-body">
-                <div class="dash-metric-number" style="color: var(--status-passed);">${passRate}%</div>
-                <div class="dash-metric-title">Execution Pass Rate</div>
-              </div>
-              <div class="dash-metric-footer">
-                <span>${execCount} Total Runs Executed</span>
-                <span style="opacity: 0.4;">•</span>
-                <span style="color: ${failedCount > 0 ? 'var(--status-failed)' : 'var(--text-muted)'}; font-weight: 600;">${failedCount} Failed</span>
-              </div>
-            </div>
-
-            <!-- Card 3: Validation Rules -->
-            <div class="dash-metric-card" id="dash-tile-rules" title="Browse validation rules catalog">
-              <div class="dash-metric-header">
-                <div class="dash-metric-icon" style="background: rgba(245,158,11,0.12); color: #d97706;">🛡️</div>
-                <span class="dash-metric-trend" style="background: rgba(245,158,11,0.1); color: #b45309;">${Object.keys(dimCounts).length} Dimensions</span>
-              </div>
-              <div class="dash-metric-body">
-                <div class="dash-metric-number">${ruleCount}</div>
-                <div class="dash-metric-title">Active Rules Catalog</div>
-              </div>
-              <div class="dash-metric-footer">
-                <span>${this.rules.filter(r => r.severity === 'Critical' || r.severity === 'High').length} High/Critical</span>
-                <span style="opacity: 0.4;">•</span>
-                <span>${teamCount} Teams Covered</span>
-              </div>
-            </div>
-
-            <!-- Card 4: Issues & Remediation -->
-            <div class="dash-metric-card" id="dash-tile-issues" title="Triage issues and corrective actions">
-              <div class="dash-metric-header">
-                <div class="dash-metric-icon" style="background: ${criticalIssues > 0 ? 'rgba(239,68,68,0.12)' : 'rgba(16,185,129,0.12)'}; color: ${criticalIssues > 0 ? 'var(--status-failed)' : 'var(--status-passed)'};">
-                  ${criticalIssues > 0 ? '🚨' : '✅'}
-                </div>
-                <span class="dash-metric-trend" style="background: ${criticalIssues > 0 ? 'var(--status-failed-bg)' : 'var(--status-passed-bg)'}; color: ${criticalIssues > 0 ? 'var(--status-failed)' : 'var(--status-passed)'};">
-                  ${criticalIssues > 0 ? `${criticalIssues} Critical` : 'All Clear'}
-                </span>
-              </div>
-              <div class="dash-metric-body">
-                <div class="dash-metric-number" style="${openIssues > 0 ? 'color: var(--status-warning);' : ''}">${openIssues}</div>
-                <div class="dash-metric-title">Open Remediation Items</div>
-              </div>
-              <div class="dash-metric-footer">
-                <span style="color: ${criticalIssues > 0 ? 'var(--status-failed)' : 'var(--status-passed)'}; font-weight: 600;">
-                  ${criticalIssues === 0 ? 'No Blockers Active' : `${criticalIssues} Critical CAPA Required`}
-                </span>
-              </div>
-            </div>
-          </div>
-
-
-          <!-- 4. Recent Specifications & Quality Contracts Table -->
-          <div class="card" style="box-shadow: var(--shadow-sm);">
-            <div class="card-header" style="flex-wrap: wrap; gap: 14px;">
-              <div style="display: flex; align-items: center; gap: 12px; flex-wrap: wrap;">
-                <span class="card-title">📑 Recent Quality Specifications</span>
-                <div class="dash-filter-group" id="dash-doc-filter-group">
-                  <button type="button" class="dash-filter-pill active" data-filter="all">All (${docCount})</button>
-                  <button type="button" class="dash-filter-pill" data-filter="approved">Approved (${approvedDocs})</button>
-                  <button type="button" class="dash-filter-pill" data-filter="in review">In Review (${inReviewDocs})</button>
-                  <button type="button" class="dash-filter-pill" data-filter="draft">Draft (${draftDocs})</button>
-                </div>
-              </div>
-              <div style="display: flex; align-items: center; gap: 10px;">
-                <input type="text" id="dash-doc-search" class="form-control form-control-sm" style="width: 200px;" placeholder="Filter recent documents...">
-                <button class="btn btn-outline btn-sm" id="dash-btn-view-all-docs">View All Library ↗</button>
-              </div>
-            </div>
-            <div class="card-body" style="padding: 0;">
-              <div id="dash-docs-table-container"></div>
-            </div>
-          </div>
-
-          <!-- 5. Lower Section: Quick Operations Launchpad + Recent Activity Stream -->
-          <div class="grid-cols-2">
-            <!-- Quick Operations Launchpad -->
-            <div class="card">
-              <div class="card-header">
-                <span class="card-title">⚡ Quick Launchpad & Workflows</span>
-              </div>
-              <div class="card-body">
-                <div class="dash-quick-grid">
-                  <div class="dash-quick-tile" id="dash-quick-new">
-                    <div class="dash-quick-tile-icon" style="background: rgba(31,78,121,0.1); color: var(--primary-color);">➕</div>
-                    <div>
-                      <div class="dash-quick-tile-title">New Document</div>
-                      <div class="dash-quick-tile-desc">Blank specification</div>
-                    </div>
-                  </div>
-                  <div class="dash-quick-tile" id="dash-quick-template">
-                    <div class="dash-quick-tile-icon" style="background: rgba(68,114,196,0.1); color: var(--secondary-color);">📋</div>
-                    <div>
-                      <div class="dash-quick-tile-title">Use Template</div>
-                      <div class="dash-quick-tile-desc">9 standard schemas</div>
-                    </div>
-                  </div>
-                  <div class="dash-quick-tile" id="dash-quick-pdf">
-                    <div class="dash-quick-tile-icon" style="background: rgba(220,38,38,0.1); color: #dc2626;">📄</div>
-                    <div>
-                      <div class="dash-quick-tile-title">Import PDF</div>
-                      <div class="dash-quick-tile-desc">Extract & map fields</div>
-                    </div>
-                  </div>
-                  <div class="dash-quick-tile" id="dash-quick-sql">
-                    <div class="dash-quick-tile-icon" style="background: rgba(245,158,11,0.1); color: #d97706;">💾</div>
-                    <div>
-                      <div class="dash-quick-tile-title">SQL Library</div>
-                      <div class="dash-quick-tile-desc">Query assertions</div>
-                    </div>
-                  </div>
-                  <div class="dash-quick-tile" id="dash-quick-users">
-                    <div class="dash-quick-tile-icon" style="background: rgba(16,185,129,0.1); color: var(--status-passed);">👥</div>
-                    <div>
-                      <div class="dash-quick-tile-title">User Directory</div>
-                      <div class="dash-quick-tile-desc">Attributions & teams</div>
-                    </div>
-                  </div>
-                  <div class="dash-quick-tile" id="dash-quick-import-dldoc">
-                    <div class="dash-quick-tile-icon" style="background: rgba(139,92,246,0.1); color: #8b5cf6;">📥</div>
-                    <div>
-                      <div class="dash-quick-tile-title">Import Backup</div>
-                      <div class="dash-quick-tile-desc">Restore .dldoc / JSON</div>
-                    </div>
-                  </div>
-                </div>
-              </div>
-            </div>
-
-            <!-- Live Workspace Activity Stream -->
-            <div class="card">
-              <div class="card-header">
-                <span class="card-title">📜 Workspace Activity & Audit Trail</span>
-                <button class="btn btn-outline btn-sm" id="dash-btn-view-audit">Audit History</button>
-              </div>
-              <div class="card-body" style="padding: 0;">
-                <div class="dash-activity-list" id="dash-activity-stream"></div>
-              </div>
-            </div>
-          </div>
-        </div>
-      `;
-
-      // Helper to render recent documents table with search & filter
-      let currentFilter = 'all';
-      let currentSearch = '';
-
-      const renderDocsTable = () => {
-        let filtered = [...this.documents];
-        if (currentFilter !== 'all') {
-          filtered = filtered.filter(d => (d.status || '').toLowerCase() === currentFilter.toLowerCase());
+      // Migrate legacy single _hubDraftSource string into repeatable array
+      if (!Array.isArray(this._hubDraftSources) || this._hubDraftSources.length === 0) {
+        this._hubDraftSources = this._hubDraftSource ? [String(this._hubDraftSource)] : [''];
+      }
+      const syncHubDraftSourcesFromDom = () => {
+        const inputs = document.querySelectorAll('.hub-cfg-source-input');
+        if (inputs && inputs.length > 0) {
+          this._hubDraftSources = Array.from(inputs).map(inp => inp.value);
+          this._hubDraftSource = this._hubDraftSources[0] || '';
         }
-        if (currentSearch) {
-          const q = currentSearch.toLowerCase();
-          filtered = filtered.filter(d => 
-            (d.title || '').toLowerCase().includes(q) ||
-            (d.id || '').toLowerCase().includes(q) ||
-            (d.businessDomain || '').toLowerCase().includes(q) ||
-            (d.author || '').toLowerCase().includes(q)
-          );
-        }
+      };
 
-        const tableContainer = document.getElementById('dash-docs-table-container');
-        if (!tableContainer) return;
+      const getSelectedTpl = () => hubTemplates.find(t => t.id === selectedTplId) || hubTemplates[0];
 
-        if (filtered.length === 0) {
-          tableContainer.innerHTML = `
-            <div style="padding: 36px 20px; text-align: center; color: var(--text-muted);">
-              <div style="font-size: 28px; margin-bottom: 8px;">📑</div>
-              <div style="font-weight: 600; font-size: 14px; color: var(--text-color);">No documents match your filter.</div>
-              <div style="font-size: 12px; margin-top: 4px;">Try searching for another keyword or switch your status filter above.</div>
+      const renderStatusPill = (status) => {
+        const s = (status || 'Draft').toLowerCase();
+        if (s === 'approved' || s === 'ready' || s === 'done') return '<span class="hub-status-pill is-ready">Ready</span>';
+        if (s.includes('review')) return '<span class="hub-status-pill is-review">In Review</span>';
+        return '<span class="hub-status-pill is-draft">Draft</span>';
+      };
+
+      const renderTypePill = (doc) => {
+        const rawT = String(doc.validationType || doc.documentType || 'Spec');
+        let cls = 'c-indigo';
+        let label = rawT.split(' ')[0] || 'Doc';
+        if (/quality|validation|table/i.test(rawT)) { cls = 'c-emerald'; label = 'Quality'; }
+        else if (/report|summary|bi/i.test(rawT)) { cls = 'c-blue'; label = 'Report'; }
+        else if (/analysis|kpi/i.test(rawT)) { cls = 'c-indigo'; label = 'Analytics'; }
+        return `<span class="hub-icon-box ${cls}" style="width:auto;height:auto;padding:3px 9px;border-radius:999px;font-size:11px;font-weight:700;">${this.escapeHtml(label)}</span>`;
+      };
+
+      const formatRelativeDate = (iso) => {
+        if (!iso) return 'Just now';
+        const diffMs = Date.now() - new Date(iso).getTime();
+        const mins = Math.floor(diffMs / 60000);
+        if (mins < 2) return 'Just now';
+        if (mins < 60) return `${mins}m ago`;
+        const hrs = Math.floor(mins / 60);
+        if (hrs < 24) return `${hrs} hour${hrs === 1 ? '' : 's'} ago`;
+        const days = Math.floor(hrs / 24);
+        if (days === 1) return 'Yesterday';
+        if (days < 7) return `${days} days ago`;
+        return new Date(iso).toLocaleDateString();
+      };
+
+      const sortedDocs = [...this.documents].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+
+      const renderRecentTableHtml = (docsList) => {
+        if (!docsList || docsList.length === 0) {
+          return `
+            <div style="padding: 26px 18px; text-align: center; color: var(--text-muted); font-size: 13px;">
+              No documents yet — select a template above and click <strong>Generate Document →</strong> to create your first one.
             </div>
           `;
-          return;
         }
-
-        tableContainer.innerHTML = `
+        return `
           <div class="table-responsive">
-            <table class="table-custom">
+            <table class="table-custom hub-recent-table" style="margin: 0;">
               <thead>
                 <tr>
-                  <th>Document Title & ID</th>
-                  <th>Domain</th>
-                  <th>Author / Context</th>
+                  <th>Name</th>
+                  <th>Type</th>
+                  <th>Last Modified</th>
                   <th>Status</th>
-                  <th>Last Updated</th>
                   <th style="text-align: right;">Actions</th>
                 </tr>
               </thead>
               <tbody>
-                ${filtered.slice(0, 6).map(doc => `
+                ${docsList.slice(0, 6).map(doc => `
                   <tr>
                     <td>
-                      <div style="font-weight: 700; color: var(--text-color); cursor: pointer;" class="btn-dash-quick-view" data-id="${doc.id}">
-                        ${this.escapeHtml(doc.title || 'Untitled Document')}
+                      <div style="display:flex;align-items:center;gap:10px;">
+                        <span class="hub-icon-box c-indigo" style="width:30px;height:30px;border-radius:8px;font-size:14px;">📄</span>
+                        <div>
+                          <div style="font-weight:700;font-size:13px;color:var(--text-color);">${this.escapeHtml(doc.title || 'Untitled Document')}</div>
+                          <div style="font-size:11px;color:var(--text-light);">${this.escapeHtml(doc.id)}</div>
+                        </div>
                       </div>
-                      <div style="font-size: 11px; color: var(--text-muted); display: flex; align-items: center; gap: 6px; margin-top: 2px;">
-                        <span style="font-family: monospace; background: var(--surface-alt); padding: 1px 5px; border-radius: 3px; border: 1px solid var(--surface-border);">${doc.id}</span>
-                        <span>v${doc.version || '1.0'}</span>
-                      </div>
                     </td>
-                    <td>
-                      <span class="badge" style="background: rgba(31,78,121,0.08); color: var(--primary-color); font-weight: 600;">
-                        ${this.escapeHtml(doc.businessDomain || 'General')}
-                      </span>
-                    </td>
-                    <td>
-                      <div style="font-size: 12px; font-weight: 600; color: var(--text-color);">${this.escapeHtml(doc.author || 'Author')}</div>
-                      <div style="font-size: 11px; color: var(--text-muted);">${this.escapeHtml(doc.targetSchema || doc.sourceSystem || 'General Specification')}</div>
-                    </td>
-                    <td>${this.getStatusBadge(doc.status)}</td>
-                    <td style="font-size: 12px; color: var(--text-muted);">${doc.updatedAt ? new Date(doc.updatedAt).toLocaleDateString() : 'N/A'}</td>
-                    <td style="text-align: right; white-space: nowrap;">
-                      <button class="btn btn-outline btn-sm btn-dash-quick-view" data-id="${doc.id}" title="Quick Preview">👁️ View</button>
-                      <button class="btn btn-outline btn-sm btn-action-edit-doc" data-id="${doc.id}" title="Edit Document">✏️ Edit</button>
-                      <button class="btn btn-danger btn-sm btn-action-delete-doc" data-id="${doc.id}" title="Delete Document">🗑️</button>
+                    <td>${renderTypePill(doc)}</td>
+                    <td style="font-size:12px;color:var(--text-muted);">${formatRelativeDate(doc.updatedAt)}</td>
+                    <td>${renderStatusPill(doc.status)}</td>
+                    <td style="text-align:right;white-space:nowrap;">
+                      <button type="button" class="btn btn-outline btn-sm btn-action-edit-doc" data-id="${this.escapeHtml(doc.id)}" title="Edit">✏️ Edit</button>
+                      <button type="button" class="btn btn-outline btn-sm btn-dash-quick-view" data-id="${this.escapeHtml(doc.id)}" title="Preview">👁️</button>
                     </td>
                   </tr>
                 `).join('')}
@@ -1867,138 +1973,535 @@
             </table>
           </div>
         `;
-
-        // Wire quick view modal buttons
-        tableContainer.querySelectorAll('.btn-dash-quick-view').forEach(btn => {
-          btn.addEventListener('click', () => {
-            this.showQuickDocModal(btn.dataset.id);
-          });
-        });
-
-        // Wire edit buttons
-        tableContainer.querySelectorAll('.btn-action-edit-doc').forEach(btn => {
-          btn.addEventListener('click', () => {
-            const doc = this.documents.find(d => d.id === btn.dataset.id);
-            if (doc) {
-              this.currentDoc = JSON.parse(JSON.stringify(doc));
-              this.currentDoc._originalId = doc.id;
-              this.currentEditorTab = 'tab-meta';
-              this.navigateTo('editor');
-            }
-          });
-        });
-
-        // Wire delete buttons
-        tableContainer.querySelectorAll('.btn-action-delete-doc').forEach(btn => {
-          btn.addEventListener('click', async (e) => {
-            e.stopPropagation();
-            await this.deleteDocument(btn.dataset.id);
-          });
-        });
       };
 
-      // Initial table render
-      renderDocsTable();
-
-      // Search input handler
-      const searchInput = document.getElementById('dash-doc-search');
-      if (searchInput) {
-        searchInput.addEventListener('input', (e) => {
-          currentSearch = e.target.value.trim();
-          renderDocsTable();
-        });
-      }
-
-      // Filter tabs handler
-      const filterGroup = document.getElementById('dash-doc-filter-group');
-      if (filterGroup) {
-        filterGroup.querySelectorAll('.dash-filter-pill').forEach(pill => {
-          pill.addEventListener('click', () => {
-            filterGroup.querySelectorAll('.dash-filter-pill').forEach(p => p.classList.remove('active'));
-            pill.classList.add('active');
-            currentFilter = pill.dataset.filter;
-            renderDocsTable();
-          });
-        });
-      }
-
-      if (this._dashCharts) {
-        if (this._dashCharts.dimChart) { try { this._dashCharts.dimChart.destroy(); } catch(e) {} }
-        if (this._dashCharts.execChart) { try { this._dashCharts.execChart.destroy(); } catch(e) {} }
-        this._dashCharts = {};
-      }
-
-      // Render Activity Stream from Audit Logs
-      const activityBox = document.getElementById('dash-activity-stream');
-      if (activityBox) {
-        const logs = (this.auditLogs && this.auditLogs.length > 0) ? this.auditLogs.slice(0, 5) : [
-          { action: 'Workspace Loaded', details: 'All specifications & rules verified in local storage', actor: 'System', timestamp: new Date().toISOString() },
-          { action: 'Validation Engine Ready', details: 'Offline execution engine standby', actor: 'Engine', timestamp: new Date(Date.now() - 3600000).toISOString() }
-        ];
-
-        activityBox.innerHTML = logs.map(l => {
-          let icon = '📝';
-          let iconBg = 'rgba(68,114,196,0.1)';
-          let iconColor = 'var(--secondary-color)';
-          const act = (l.action || '').toLowerCase();
-          if (act.includes('delete')) { icon = '🗑️'; iconBg = 'rgba(239,68,68,0.1)'; iconColor = '#ef4444'; }
-          else if (act.includes('create') || act.includes('add')) { icon = '➕'; iconBg = 'rgba(16,185,129,0.1)'; iconColor = '#10b981'; }
-          else if (act.includes('exec') || act.includes('run')) { icon = '⚡'; iconBg = 'rgba(245,158,11,0.1)'; iconColor = '#f59e0b'; }
-          else if (act.includes('backup') || act.includes('export')) { icon = '💾'; iconBg = 'rgba(139,92,246,0.1)'; iconColor = '#8b5cf6'; }
-
-          const timeStr = l.timestamp ? new Date(l.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : 'Recent';
-
+      const renderBreakdownsTabHtml = () => {
+        const list = Array.isArray(this.breakdowns) ? [...this.breakdowns].sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || '')) : [];
+        if (list.length === 0) {
           return `
-            <div class="dash-activity-item">
-              <div class="dash-activity-icon-box" style="background: ${iconBg}; color: ${iconColor};">
-                ${icon}
-              </div>
-              <div class="dash-activity-content">
-                <div class="dash-activity-title">${this.escapeHtml(l.action)}</div>
-                <div style="font-size: 11px; color: var(--text-color); margin-top: 1px;">${this.escapeHtml(l.details || '')}</div>
-                <div class="dash-activity-meta">
-                  <span>👤 ${this.escapeHtml(l.actor || 'User')}</span>
-                  <span>•</span>
-                  <span>🕒 ${timeStr}</span>
-                </div>
+            <div class="hub-recent-card" style="padding: 28px; text-align: center;">
+              <div style="font-size: 32px; margin-bottom: 8px;">🧩</div>
+              <div style="font-weight: 700; margin-bottom: 4px;">No breakdowns saved yet</div>
+              <div style="font-size: 12.5px; color: var(--text-muted); margin-bottom: 14px;">Launch the Universal Modular Breakdown Studio to build, drag-and-drop, and export/import editable PDFs.</div>
+              <button type="button" class="btn btn-primary btn-sm" id="hub-open-brk-studio">Open Breakdown Generator →</button>
+            </div>
+          `;
+        }
+        return `
+          <div class="hub-recent-card">
+            <div class="hub-recent-header">
+              <span class="hub-recent-title">🧩 Saved Breakdowns (${list.length})</span>
+              <button type="button" class="hub-link-btn" id="hub-open-brk-studio">Open Studio →</button>
+            </div>
+            <div class="table-responsive">
+              <table class="table-custom" style="margin: 0;">
+                <thead>
+                  <tr>
+                    <th>Title</th>
+                    <th>Mode</th>
+                    <th>Items</th>
+                    <th>Updated</th>
+                    <th style="text-align:right;">Action</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${list.slice(0, 6).map(b => `
+                    <tr>
+                      <td>
+                        <div style="font-weight:700;font-size:13px;">${this.escapeHtml(b.title || 'Untitled Breakdown')}</div>
+                        <div style="font-size:11px;color:var(--text-light);">${this.escapeHtml(b.id)} • v${this.escapeHtml(b.version || '1.0')}</div>
+                      </td>
+                      <td><span class="badge badge-info">${this.escapeHtml(b.mode || 'custom')}</span></td>
+                      <td>${(b.items || []).length} items</td>
+                      <td style="font-size:12px;color:var(--text-muted);">${formatRelativeDate(b.updatedAt)}</td>
+                      <td style="text-align:right;">
+                        <button type="button" class="btn btn-primary btn-sm btn-hub-open-brk" data-id="${this.escapeHtml(b.id)}">Open →</button>
+                      </td>
+                    </tr>
+                  `).join('')}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        `;
+      };
+
+      const tpl = getSelectedTpl();
+      const draftTitle = this._hubDraftTitle !== undefined ? this._hubDraftTitle : '';
+      const draftDesc = this._hubDraftDesc !== undefined ? this._hubDraftDesc : '';
+
+      const renderInspectorBody = () => {
+        const cur = getSelectedTpl();
+        if (inspectorTab === 'preview') {
+          return `
+            <div class="hub-preview-card">
+              <div style="font-weight:800;color:var(--text-color);font-size:13px;">${this.escapeHtml(draftTitle || cur.title)}</div>
+              <div style="line-height:1.45;">${this.escapeHtml(draftDesc || cur.desc)}</div>
+              <div style="border-top:1px dashed var(--surface-border-strong);padding-top:8px;margin-top:4px;font-size:11.5px;">
+                <strong>Included Sections:</strong>
+                <ul style="margin:6px 0 0 16px;padding:0;line-height:1.6;">
+                  ${cur.isBreakdown
+                    ? '<li>Executive Summary &amp; Scope</li><li>Draggable Hierarchy Tree / Table</li><li>Technical Tables &amp; Snippets</li><li>Rich Notes &amp; Editable PDF</li>'
+                    : '<li>1. Overview &amp; Metadata</li><li>2. Data Sources</li><li>3–5. SQL Workbench, Screenshots &amp; Governance</li><li>6. Rich Text Notes (Last Section)</li>'}
+                </ul>
               </div>
             </div>
           `;
-        }).join('');
-      }
+        }
+        if (inspectorTab === 'output') {
+          return `
+            <div class="hub-preview-card">
+              <div style="font-weight:700;color:var(--text-color);font-size:12.5px;">Supported Offline Exports</div>
+              <div style="display:flex;flex-direction:column;gap:6px;margin-top:4px;">
+                <div>📄 <strong>Enterprise PDF</strong> ${cur.isBreakdown ? '(Lossless Editable)' : '(Auto-TOC &amp; Notes)'}</div>
+                <div>📘 <strong>Word (.docx)</strong> &amp; 🌐 <strong>Printable HTML</strong></div>
+                <div>📝 <strong>Notion Markdown</strong> &amp; 🏢 <strong>Confluence Wiki</strong></div>
+                <div>📦 <strong>${cur.isBreakdown ? '.dlbreakdown JSON' : '.dldoc Package'}</strong></div>
+              </div>
+              <div style="font-size:11px;color:var(--text-light);margin-top:6px;">
+                100% browser-native — zero files leave your machine.
+              </div>
+            </div>
+          `;
+        }
+        return `
+          <div style="display:flex;flex-direction:column;gap:12px;">
+            <div class="hub-insp-section-title">${cur.isBreakdown ? 'Breakdown Details' : 'Document Details'}</div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label class="form-label required" style="font-size:12px;">Title</label>
+              <input type="text" id="hub-cfg-title" class="form-control form-control-sm" value="${this.escapeHtml(draftTitle)}" placeholder="e.g. Q4 Analytics Report">
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label class="form-label" style="font-size:12px;">Description</label>
+              <textarea id="hub-cfg-desc" class="form-control form-control-sm" rows="3" placeholder="Brief summary of scope, goals, or findings...">${this.escapeHtml(draftDesc)}</textarea>
+            </div>
+            <div class="hub-insp-section-title" style="margin-top:2px;">Settings</div>
+            <div class="form-group" style="margin-bottom:0;">
+              <div class="hub-table-path-header">
+                <label class="form-label" style="font-size:12px;margin:0;" for="hub-cfg-source">Target Table Path</label>
+                <button type="button" id="hub-btn-add-table-path" class="btn btn-outline btn-xs hub-btn-add-path" title="Add Target Table Path" aria-label="Add Target Table Path">+</button>
+              </div>
+              <div id="hub-cfg-sources-list" class="hub-table-paths-list">
+                ${(this._hubDraftSources || ['']).map((srcVal, sIdx, arr) => `
+                  <div class="hub-table-path-row" data-idx="${sIdx}">
+                    <input type="text" ${sIdx === 0 ? 'id="hub-cfg-source" ' : ''}class="form-control form-control-sm hub-cfg-source-input" data-idx="${sIdx}" list="dl-tables" value="${this.escapeHtml(srcVal)}" placeholder="e.g. hive.raw.table_name">
+                    ${arr.length > 1 ? `<button type="button" class="btn btn-outline btn-xs hub-btn-del-path" data-idx="${sIdx}" title="Remove table path" aria-label="Remove table path">✕</button>` : ''}
+                  </div>
+                `).join('')}
+              </div>
+            </div>
+            <div class="form-group" style="margin-bottom:0;">
+              <label class="form-label" style="font-size:12px;">Discipline Profile</label>
+              <select id="hub-cfg-profile" class="form-control form-control-sm">
+                <option value="data_analysis" ${cur.profile === 'data_analysis' ? 'selected' : ''}>📈 Data Analysis</option>
+                <option value="data_quality" ${cur.profile === 'data_quality' ? 'selected' : ''}>🛡️ Data Quality</option>
+                <option value="data_engineering" ${cur.profile === 'data_engineering' ? 'selected' : ''}>⚙️ Data Engineering</option>
+                <option value="data_modelling" ${cur.profile === 'data_modelling' ? 'selected' : ''}>📐 Data Modelling</option>
+              </select>
+            </div>
+            <div class="hub-insp-section-title" style="margin-top:2px;">Optional Options</div>
+            <div>
+              <label class="hub-check-row"><input type="checkbox" id="hub-opt-summary" checked> Include Executive Summary</label>
+              <label class="hub-check-row"><input type="checkbox" id="hub-opt-notes" checked> Include Rich Notes Section</label>
+              <label class="hub-check-row"><input type="checkbox" id="hub-opt-sql"> Pre-open Technical / SQL Section</label>
+            </div>
+          </div>
+        `;
+      };
 
-      // Wire Navigation & Tile Clicks
-      document.getElementById('dash-hero-btn-new-doc')?.addEventListener('click', () => {
-        this.currentDoc = null;
-        this.currentEditorTab = 'tab-meta';
-        this.navigateTo('editor');
+      container.innerHTML = `
+        <div class="hub-layout ${inspectorOpen ? '' : 'inspector-closed'}">
+          <!-- Main Center Canvas -->
+          <div class="hub-main">
+            <div class="hub-breadcrumb">
+              <span>🏠 Home</span>
+              <span>›</span>
+              <strong>Document Generator</strong>
+            </div>
+
+            <!-- Wavy Lavender Hero Banner -->
+            <div class="hub-hero-banner">
+              <svg class="hub-hero-wave" viewBox="0 0 900 180" preserveAspectRatio="none" aria-hidden="true">
+                <path d="M520,180 C620,60 760,150 900,40 L900,180 Z" fill="rgba(124,111,247,0.16)"></path>
+                <path d="M600,180 C690,100 810,165 900,90 L900,180 Z" fill="rgba(91,92,230,0.14)"></path>
+                <circle cx="835" cy="48" r="34" fill="rgba(167,139,250,0.16)"></circle>
+              </svg>
+              <div class="hub-hero-left">
+                <div class="hub-hero-wand" aria-hidden="true">🪄</div>
+                <div>
+                  <h2 class="hub-hero-title">Document Generator</h2>
+                  <p class="hub-hero-subtitle">Create professional ${this.escapeHtml(profileName)} specs &amp; breakdowns with ease — 100% offline.</p>
+                </div>
+              </div>
+              <div class="hub-hero-tagline">Turn data into<br>insights ✨</div>
+            </div>
+
+            <!-- Tabs & View Mode Toggle -->
+            <div class="hub-tabs-row">
+              <div class="hub-tabs-list">
+                <button type="button" class="hub-tab-btn ${activeHubTab === 'templates' ? 'active' : ''}" data-hub-tab="templates">⊞ Templates</button>
+                <button type="button" class="hub-tab-btn ${activeHubTab === 'recent' ? 'active' : ''}" data-hub-tab="recent">🕒 Recent (${docCount})</button>
+                <button type="button" class="hub-tab-btn ${activeHubTab === 'breakdowns' ? 'active' : ''}" data-hub-tab="breakdowns">🧩 Breakdowns (${brkCount})</button>
+              </div>
+              <div class="hub-tabs-actions">
+                <div class="hub-view-switcher">
+                  <button type="button" class="hub-view-sw-btn ${hubViewMode === 'cards' ? 'active' : ''}" data-hub-view="cards">⊞ Cards</button>
+                  <button type="button" class="hub-view-sw-btn ${hubViewMode === 'list' ? 'active' : ''}" data-hub-view="list">☰ List</button>
+                </div>
+                <button type="button" id="hub-btn-toggle-inspector" class="hub-inspector-toggle-btn ${inspectorOpen ? 'active' : ''}" aria-expanded="${inspectorOpen ? 'true' : 'false'}" title="${inspectorOpen ? 'Hide configuration panel' : 'Open configuration panel'}">
+                  <span>⚙️</span>
+                  <span>${inspectorOpen ? 'Hide Panel' : 'Configure'}</span>
+                </button>
+              </div>
+            </div>
+
+            <!-- Dynamic Tab Content -->
+            ${activeHubTab === 'templates' ? `
+              <div class="hub-section-heading">Document Templates</div>
+              <div class="hub-tpl-grid ${hubViewMode === 'list' ? 'is-list-mode' : ''}">
+                ${hubTemplates.map(t => `
+                  <button type="button" class="hub-tpl-card ${t.id === selectedTplId ? 'is-selected' : ''}" data-tpl-id="${t.id}">
+                    <span class="hub-tpl-check">✓</span>
+                    <span class="hub-icon-box c-${t.color}">${t.icon}</span>
+                    <div style="flex:1;min-width:0;">
+                      <div class="hub-tpl-title">${this.escapeHtml(t.title)}</div>
+                      <div class="hub-tpl-desc">${this.escapeHtml(t.desc)}</div>
+                    </div>
+                    <div class="hub-tpl-footer">
+                      <span>🕒 ${this.escapeHtml(t.used)}</span>
+                      <span class="hub-tpl-arrow">→</span>
+                    </div>
+                  </button>
+                `).join('')}
+              </div>
+            ` : activeHubTab === 'breakdowns' ? renderBreakdownsTabHtml() : ''}
+
+            <!-- Compact KPI Strip (always visible on Templates tab) -->
+            ${activeHubTab === 'templates' ? `
+              <div class="hub-kpi-strip">
+                <div class="hub-kpi-mini" id="dash-tile-docs">
+                  <span class="hub-icon-box c-indigo" style="width:36px;height:36px;font-size:17px;">📑</span>
+                  <div><div class="hub-kpi-mini-val">${docCount}</div><div class="hub-kpi-mini-lbl">Documents</div></div>
+                </div>
+                <div class="hub-kpi-mini" id="dash-tile-breakdowns">
+                  <span class="hub-icon-box c-violet" style="width:36px;height:36px;font-size:17px;">🧩</span>
+                  <div><div class="hub-kpi-mini-val">${brkCount}</div><div class="hub-kpi-mini-lbl">Breakdowns</div></div>
+                </div>
+                <div class="hub-kpi-mini" id="dash-tile-sql">
+                  <span class="hub-icon-box c-emerald" style="width:36px;height:36px;font-size:17px;">💾</span>
+                  <div><div class="hub-kpi-mini-val">${sqlCount}</div><div class="hub-kpi-mini-lbl">SQL Library</div></div>
+                </div>
+                <div class="hub-kpi-mini" id="dash-tile-users">
+                  <span class="hub-icon-box c-amber" style="width:36px;height:36px;font-size:17px;">👥</span>
+                  <div><div class="hub-kpi-mini-val">${userCount}</div><div class="hub-kpi-mini-lbl">Team Members</div></div>
+                </div>
+              </div>
+            ` : ''}
+
+            <!-- Recent Documents Table -->
+            ${activeHubTab !== 'breakdowns' ? `
+              <div class="hub-recent-card">
+                <div class="hub-recent-header">
+                  <span class="hub-recent-title">🕒 Recent Documents</span>
+                  <button type="button" class="hub-link-btn" id="dash-btn-view-all-docs">View all →</button>
+                </div>
+                ${renderRecentTableHtml(sortedDocs)}
+              </div>
+            ` : ''}
+          </div>
+
+          <!-- Right Inspector Panel (Toggleable, Closed by Default) -->
+          ${inspectorOpen ? `
+            <aside class="hub-inspector" id="hub-inspector-panel">
+                <div class="hub-inspector-head">
+                <span class="hub-icon-box c-${tpl.color}">${tpl.icon}</span>
+                <div style="flex:1;min-width:0;">
+                  <div class="hub-inspector-title" id="hub-insp-title">${this.escapeHtml(tpl.title)}</div>
+                  <div class="hub-inspector-sub" id="hub-insp-sub">${this.escapeHtml(tpl.desc)}</div>
+                </div>
+                ${tpl.isCustom ? `<button type="button" id="hub-btn-del-custom-tpl" class="hub-inspector-close-btn" title="Delete custom template" aria-label="Delete custom template" style="color:#ef4444;">🗑️</button>` : ''}
+                <button type="button" id="hub-btn-close-inspector" class="hub-inspector-close-btn" title="Close panel" aria-label="Close panel">✕</button>
+              </div>
+
+              <div class="hub-inspector-tabs">
+                <button type="button" class="hub-insp-tab ${inspectorTab === 'configure' ? 'active' : ''}" data-insp-tab="configure">⚙️ Configure</button>
+                <button type="button" class="hub-insp-tab ${inspectorTab === 'preview' ? 'active' : ''}" data-insp-tab="preview">👁️ Preview</button>
+                <button type="button" class="hub-insp-tab ${inspectorTab === 'output' ? 'active' : ''}" data-insp-tab="output">⬇️ Output</button>
+              </div>
+
+              <div id="hub-insp-body">
+                ${renderInspectorBody()}
+              </div>
+
+              <button type="button" class="hub-generate-btn" id="hub-btn-generate">
+                <span>✨</span>
+                <span>${tpl.isBreakdown ? 'Open Breakdown Studio →' : 'Generate Document →'}</span>
+              </button>
+            </aside>
+          ` : ''}
+        </div>
+      `;
+
+      const saveHubDrafts = () => {
+        const tInp = document.getElementById('hub-cfg-title');
+        const dInp = document.getElementById('hub-cfg-desc');
+        if (tInp) this._hubDraftTitle = tInp.value;
+        if (dInp) this._hubDraftDesc = dInp.value;
+        syncHubDraftSourcesFromDom();
+      };
+
+      // Toggle & close Inspector panel
+      document.getElementById('hub-btn-toggle-inspector')?.addEventListener('click', () => {
+        saveHubDrafts();
+        this._hubInspectorOpen = !inspectorOpen;
+        this.renderDashboard(container);
       });
-      document.getElementById('dash-hero-btn-templates')?.addEventListener('click', () => {
-        this.navigateTo('templates');
+      document.getElementById('hub-btn-close-inspector')?.addEventListener('click', () => {
+        saveHubDrafts();
+        this._hubInspectorOpen = false;
+        this.renderDashboard(container);
       });
+      document.getElementById('hub-btn-del-custom-tpl')?.addEventListener('click', async () => {
+        const cur = getSelectedTpl();
+        if (cur && cur.isCustom && typeof this.deleteCustomHubTemplate === 'function') {
+          this._hubInspectorOpen = false;
+          this._hubSelectedTplId = null;
+          await this.deleteCustomHubTemplate(cur.id);
+        }
+      });
+
+      // Bind template card selection (also opens configuration panel)
+      container.querySelectorAll('.hub-tpl-card').forEach(card => {
+        card.addEventListener('click', () => {
+          this._hubSelectedTplId = card.dataset.tplId;
+          const nextTpl = hubTemplates.find(t => t.id === this._hubSelectedTplId) || hubTemplates[0];
+          this._hubDraftTitle = '';
+          this._hubDraftDesc = '';
+          this._hubDraftSources = [''];
+          this._hubDraftSource = '';
+          this._hubInspectorOpen = true;
+          this.renderDashboard(container);
+        });
+      });
+
+      // Bind Hub underline tabs
+      container.querySelectorAll('.hub-tab-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          this._hubActiveTab = btn.dataset.hubTab;
+          this.renderDashboard(container);
+        });
+      });
+
+      // Bind Cards / List view toggle
+      container.querySelectorAll('.hub-view-sw-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          this._hubViewMode = btn.dataset.hubView;
+          this.renderDashboard(container);
+        });
+      });
+
+      // Bind Inspector tabs
+      container.querySelectorAll('.hub-insp-tab').forEach(btn => {
+        btn.addEventListener('click', () => {
+          saveHubDrafts();
+          this._hubInspectorTab = btn.dataset.inspTab;
+          this.renderDashboard(container);
+        });
+      });
+
+      // Track live draft typing
+      document.getElementById('hub-cfg-title')?.addEventListener('input', (e) => { this._hubDraftTitle = e.target.value; });
+      document.getElementById('hub-cfg-desc')?.addEventListener('input', (e) => { this._hubDraftDesc = e.target.value; });
+
+      // Repeatable Target Table Path inputs with '+' add button
+      const renderHubSourceInputs = (focusLast = false) => {
+        const listEl = document.getElementById('hub-cfg-sources-list');
+        if (!listEl) return;
+        const sources = Array.isArray(this._hubDraftSources) && this._hubDraftSources.length > 0 ? this._hubDraftSources : [''];
+        listEl.innerHTML = sources.map((srcVal, sIdx, arr) => `
+          <div class="hub-table-path-row" data-idx="${sIdx}">
+            <input type="text" ${sIdx === 0 ? 'id="hub-cfg-source" ' : ''}class="form-control form-control-sm hub-cfg-source-input" data-idx="${sIdx}" list="dl-tables" value="${this.escapeHtml(srcVal)}" placeholder="e.g. hive.raw.table_name">
+            ${arr.length > 1 ? `<button type="button" class="btn btn-outline btn-xs hub-btn-del-path" data-idx="${sIdx}" title="Remove table path" aria-label="Remove table path">✕</button>` : ''}
+          </div>
+        `).join('');
+        bindHubSourceInputEvents();
+        if (focusLast) {
+          const inputs = listEl.querySelectorAll('.hub-cfg-source-input');
+          inputs[inputs.length - 1]?.focus();
+        }
+      };
+      const bindHubSourceInputEvents = () => {
+        document.querySelectorAll('.hub-cfg-source-input').forEach(inp => {
+          inp.addEventListener('input', () => syncHubDraftSourcesFromDom());
+          inp.addEventListener('keydown', (e) => {
+            if (e.key === 'Enter') {
+              e.preventDefault();
+              syncHubDraftSourcesFromDom();
+              this._hubDraftSources.push('');
+              renderHubSourceInputs(true);
+            }
+          });
+        });
+        document.querySelectorAll('.hub-btn-del-path').forEach(btn => {
+          btn.addEventListener('click', () => {
+            syncHubDraftSourcesFromDom();
+            const idx = Number(btn.dataset.idx);
+            if (this._hubDraftSources.length > 1) {
+              this._hubDraftSources.splice(idx, 1);
+            } else {
+              this._hubDraftSources = [''];
+            }
+            this._hubDraftSource = this._hubDraftSources[0] || '';
+            renderHubSourceInputs(false);
+          });
+        });
+      };
+      bindHubSourceInputEvents();
+      document.getElementById('hub-btn-add-table-path')?.addEventListener('click', () => {
+        syncHubDraftSourcesFromDom();
+        this._hubDraftSources.push('');
+        renderHubSourceInputs(true);
+      });
+
+      // Generate Document / Launch Unified Studio CTA (always starts blank unless user entered values)
+      document.getElementById('hub-btn-generate')?.addEventListener('click', () => {
+        syncHubDraftSourcesFromDom();
+        const cur = getSelectedTpl();
+        const titleVal = (document.getElementById('hub-cfg-title')?.value ?? this._hubDraftTitle ?? '').trim();
+        const descVal = (document.getElementById('hub-cfg-desc')?.value ?? this._hubDraftDesc ?? '').trim();
+        const sourceValues = (Array.isArray(this._hubDraftSources) ? this._hubDraftSources : [])
+          .map(v => String(v || '').trim())
+          .filter(Boolean);
+        const hubParsedEntries = [];
+        sourceValues.forEach(sv => {
+          sv.split(/[\n,;]+/).map(s => this.parseFullTablePath(s)).filter(Boolean).forEach(p => {
+            hubParsedEntries.push({ id: `tbl-${Date.now()}-${hubParsedEntries.length}`, ...p });
+          });
+        });
+        const profVal = document.getElementById('hub-cfg-profile')?.value || cur.profile || profileKey;
+        const openSql = Boolean(document.getElementById('hub-opt-sql')?.checked);
+
+        if (cur.isCustom && cur.customTemplateRef && typeof this.applyCustomTemplateToNewDoc === 'function') {
+          this.currentDoc = this.applyCustomTemplateToNewDoc(cur.customTemplateRef, {
+            title: titleVal,
+            executiveSummary: descVal,
+            teamProfile: profVal,
+            extraTableEntries: hubParsedEntries
+          });
+          this.currentEditorTab = this.currentDoc.docMode === 'breakdown' ? 'tab-breakdown' : (openSql ? 'tab-sql' : 'tab-meta');
+          this.navigateTo('editor', { activeTab: this.currentEditorTab });
+          return;
+        }
+
+        if (cur.isBreakdown) {
+          if (typeof this.createUnifiedDocument === 'function') {
+            this.currentDoc = this.createUnifiedDocument('breakdown', cur.breakdownMode || 'custom', {
+              title: titleVal,
+              executiveSummary: descVal,
+              teamProfile: profVal
+            });
+            if (hubParsedEntries.length > 0 && this.currentDoc.dataSource) {
+              this.currentDoc.dataSource.tableEntries = hubParsedEntries;
+              this.syncLegacyDataSourceFields(this.currentDoc);
+              if (typeof this.syncUnifiedBreakdownIntoDoc === 'function') {
+                this.syncUnifiedBreakdownIntoDoc(this.currentDoc);
+              }
+            }
+            this.currentEditorTab = 'tab-breakdown';
+            this.navigateTo('editor', { activeTab: 'tab-breakdown' });
+          } else {
+            this.navigateTo('breakdown-studio');
+          }
+          return;
+        }
+
+        const now = new Date().toISOString();
+        const genId = 'DOC-' + now.slice(0, 10).replace(/-/g, '') + '-' + Math.floor(1000 + Math.random() * 9000);
+        const hubFirstEntry = hubParsedEntries[0] || {};
+        this.currentDoc = {
+          id: genId,
+          title: titleVal,
+          teamProfile: profVal,
+          teamAttributes: {},
+          validationType: cur.validationType || '',
+          team: '',
+          usernames: [],
+          activeSections: ['executive_scope'],
+          dynamicInputs: [],
+          validatedModels: [],
+          validatedTables: [],
+          screenshots: [],
+          documentType: cur.docType || '',
+          businessDomain: '',
+          owner: '',
+          reviewer: '',
+          status: 'Draft',
+          priority: 'Medium',
+          executionFrequency: '',
+          version: '1.0',
+          createdAt: now,
+          updatedAt: now,
+          executiveSummary: descVal,
+          businessObjective: '',
+          dataSource: {
+            system: '',
+            catalog: hubFirstEntry.catalog || '',
+            schema: hubFirstEntry.schema || '',
+            tables: hubParsedEntries.map(e => e.table).filter(Boolean),
+            tableEntries: hubParsedEntries,
+            dependencies: '',
+            mappings: []
+          },
+          sqlDialect: 'Trino',
+          sqlQuery: '',
+          sqlNotes: '',
+          sqlQueries: [],
+          expectedResult: '',
+          actualResult: '',
+          threshold: '',
+          remediation: '',
+          rules: [],
+          executions: [],
+          issues: [],
+          approvals: [],
+          notes: '',
+          versionHistory: []
+        };
+        this.currentEditorTab = openSql ? 'tab-sql' : 'tab-meta';
+        this.navigateTo('editor', { activeTab: this.currentEditorTab });
+      });
+
+      // Recent Documents row actions
+      container.querySelectorAll('.btn-action-edit-doc').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const doc = this.documents.find(d => d.id === btn.dataset.id);
+          if (doc) {
+            this.currentDoc = JSON.parse(JSON.stringify(doc));
+            this.currentDoc._originalId = doc.id;
+            this.currentEditorTab = 'tab-meta';
+            this.navigateTo('editor');
+          }
+        });
+      });
+      container.querySelectorAll('.btn-dash-quick-view').forEach(btn => {
+        btn.addEventListener('click', () => this.showQuickDocModal(btn.dataset.id));
+      });
+
+      // Breakdowns tab actions
+      document.getElementById('hub-open-brk-studio')?.addEventListener('click', () => this.navigateTo('breakdown-studio'));
+      container.querySelectorAll('.btn-hub-open-brk').forEach(btn => {
+        btn.addEventListener('click', () => {
+          if (typeof this.openBreakdownInStudio === 'function') this.openBreakdownInStudio(btn.dataset.id, 'studio');
+        });
+      });
+
+      // KPI tiles & view all navigation
       document.getElementById('dash-tile-docs')?.addEventListener('click', () => this.navigateTo('documents'));
-      document.getElementById('dash-tile-executions')?.addEventListener('click', () => this.navigateTo('executions'));
-      document.getElementById('dash-tile-rules')?.addEventListener('click', () => this.navigateTo('rules'));
-      document.getElementById('dash-tile-issues')?.addEventListener('click', () => this.navigateTo('issues'));
-
+      document.getElementById('dash-tile-breakdowns')?.addEventListener('click', () => this.navigateTo('breakdown-studio'));
+      document.getElementById('dash-tile-sql')?.addEventListener('click', () => this.navigateTo('sql-library'));
+      document.getElementById('dash-tile-users')?.addEventListener('click', () => this.navigateTo('users'));
       document.getElementById('dash-btn-view-all-docs')?.addEventListener('click', () => this.navigateTo('documents'));
-      document.getElementById('dash-btn-view-audit')?.addEventListener('click', () => this.navigateTo('audit'));
-
-      // Quick launchpad actions
-      document.getElementById('dash-quick-new')?.addEventListener('click', () => {
-        this.currentDoc = null;
-        this.currentEditorTab = 'tab-meta';
-        this.navigateTo('editor');
-      });
-      document.getElementById('dash-quick-template')?.addEventListener('click', () => this.navigateTo('templates'));
-      document.getElementById('dash-quick-pdf')?.addEventListener('click', () => this.navigateTo('pdf-import'));
-      document.getElementById('dash-quick-sql')?.addEventListener('click', () => this.navigateTo('sql-library'));
-      document.getElementById('dash-quick-users')?.addEventListener('click', () => this.navigateTo('users'));
-      (document.getElementById('dash-quick-import-dldoc') || document.getElementById('dash-quick-import-dqdoc'))?.addEventListener('click', () => {
-        document.getElementById('input-quick-import-file')?.click();
-      });
     },
-
     showQuickDocModal(docId) {
       const doc = this.documents.find(d => d.id === docId);
       if (!doc) return;
@@ -2413,6 +2916,36 @@
         }
       });
 
+      // 4. Search through Saved Breakdowns
+      (this.breakdowns || []).forEach(brk => {
+        let score = 0;
+        const itemText = (brk.items || []).map(it => `${it.title || ''} ${it.owner || ''} ${it.actionType || ''} ${it.actionDate || ''} ${it.details || ''} ${it.tag || ''}`).join(' ').toLowerCase();
+        const richNotesText = (brk.richNotes || []).map(n => `${n.title || ''} ${n.html || ''}`).join(' ').toLowerCase();
+        if ((brk.title || '').toLowerCase().includes(q)) score += 14;
+        if ((brk.id || '').toLowerCase().includes(q)) score += 10;
+        if ((brk.summary || '').toLowerCase().includes(q) || (brk.notes || '').toLowerCase().includes(q) || richNotesText.includes(q) || itemText.includes(q)) score += 7;
+        if ((brk.mode || '').toLowerCase().includes(q) || (brk.domain || '').toLowerCase().includes(q) || (brk.owner || '').toLowerCase().includes(q)) score += 5;
+
+        if (score > 0) {
+          const bId = `brk-${brk.id}`;
+          if (!seenIds.has(bId)) {
+            results.push({
+              id: bId,
+              title: brk.title || 'Untitled Breakdown',
+              category: 'Breakdowns',
+              description: `${brk.id} • Mode: ${brk.mode || 'custom'} • ${(brk.items || []).length} items • v${brk.version || '1.0'}`,
+              filePath: `${brk.id}.dlbreakdown`,
+              fileType: 'dlbreakdown',
+              keywords: [brk.id, brk.mode || '', brk.domain || '', brk.owner || ''],
+              viewAction: { type: 'open_breakdown', target: brk.id, label: 'Open in Studio' },
+              score,
+              source: 'breakdowns'
+            });
+            seenIds.add(bId);
+          }
+        }
+      });
+
       return results.sort((a, b) => b.score - a.score);
     },
 
@@ -2466,7 +2999,8 @@
         'Files & Datasets': '📁',
         'Saved Documents': '📑',
         'SQL Assertions Library': '💾',
-        'SQL Queries in Documents': '💾'
+        'SQL Queries in Documents': '💾',
+        'Breakdowns': '🧩'
       };
 
       for (const [catName, items] of Object.entries(categories)) {
@@ -2600,6 +3134,10 @@
             this.currentEditorTab = actionObj.tab || 'tab-sql';
             this.navigateTo('editor', { activeTab: actionObj.tab || 'tab-sql' });
           }
+        } else if (type === 'open_breakdown') {
+          if (typeof this.openBreakdownInStudio === 'function') {
+            this.openBreakdownInStudio(target, 'studio');
+          }
         }
       } else if (actionType === 'download') {
         const type = actionObj.type;
@@ -2611,7 +3149,7 @@
             this.downloadJson(tpl, actionObj.filename || `${tpl.id}.json`);
             this.showToast(`Downloaded template "${tpl.name}"`, 'success');
           } else {
-            this.downloadFileFromUrl('templates/templates_catalog.json', 'templates_catalog.json');
+            this.downloadJson(this.templates || [], 'templates_catalog.json');
           }
         } else if (type === 'download_doc') {
           const targetDoc = (this.documents || []).find(d => d.id === actionObj.target);
@@ -2866,6 +3404,15 @@
                 <option value="">All Authors (${allUsers.length})</option>
                 ${allUsers.map(u => `<option value="${this.escapeHtml(u)}">${this.escapeHtml(u)}</option>`).join('')}
               </select>
+              <select id="doc-filter-project" class="form-control form-control-sm" style="width: 160px;">
+                <option value="">All Projects (${(this.projects || []).length})</option>
+                ${(this.projects || []).map(p => `<option value="${this.escapeHtml(p.id)}" ${this.activeDocProjectFilter === p.id ? 'selected' : ''}>${this.escapeHtml(p.icon || '📁')} ${this.escapeHtml(p.name)}</option>`).join('')}
+              </select>
+              <select id="doc-filter-tag" class="form-control form-control-sm" style="width: 135px;">
+                <option value="">All Tags</option>
+                ${(this.getAllUniqueTags ? this.getAllUniqueTags() : []).map(t => `<option value="${this.escapeHtml(t)}" ${this.activeDocTagFilter === t ? 'selected' : ''}>#${this.escapeHtml(t)}</option>`).join('')}
+              </select>
+              <button type="button" id="doc-filter-pinned" class="btn btn-outline btn-sm ${this.activeDocPinnedOnly ? 'active' : ''}" title="Show pinned documents only">★ Pinned</button>
             </div>
             <div style="display: flex; gap: 8px; align-items: center; flex-wrap: wrap;">
               <!-- Package & Import Dropdown -->
@@ -2902,8 +3449,15 @@
                 </div>
               </div>
 
+              <input type="file" id="input-doc-lib-import-pdf" accept=".pdf" style="display: none;">
+              <button type="button" class="btn btn-outline btn-sm" id="btn-doc-lib-import-pdf" title="Import Editable PDF (Spec, Hybrid, Breakdown, or External)">
+                📥 Import PDF
+              </button>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-doc-lib-new-breakdown" title="Create a new Breakdown Document in Unified Studio">
+                🧩 New Breakdown
+              </button>
               <!-- Primary Create Document Button -->
-              <button class="btn btn-primary btn-sm" id="btn-create-doc-from-list" title="Create a new document">
+              <button class="btn btn-primary btn-sm" id="btn-create-doc-from-list" title="Create a new specification document">
                 ➕ Create Document
               </button>
             </div>
@@ -2917,6 +3471,20 @@
       `;
 
       this.updateDocumentsTable();
+
+      const libPdfInp = document.getElementById('input-doc-lib-import-pdf');
+      document.getElementById('btn-doc-lib-import-pdf')?.addEventListener('click', () => libPdfInp?.click());
+      libPdfInp?.addEventListener('change', (e) => {
+        if (e.target.files && e.target.files[0]) this.importUnifiedPdfFile?.(e.target.files[0]);
+        e.target.value = '';
+      });
+      document.getElementById('btn-doc-lib-new-breakdown')?.addEventListener('click', () => {
+        if (typeof this.createUnifiedDocument === 'function') {
+          this.currentDoc = this.createUnifiedDocument('breakdown', 'wbs');
+          this.currentEditorTab = 'tab-breakdown';
+          this.navigateTo('editor', { activeTab: 'tab-breakdown' });
+        }
+      });
 
       // Bind header package & import dropdown
       const pkgDropdown = document.getElementById('dropdown-doc-lib-package');
@@ -2944,6 +3512,19 @@
       });
       document.getElementById('doc-filter-user')?.addEventListener('change', (e) => {
         this.activeDocUserFilter = e.target.value;
+        this.updateDocumentsTable();
+      });
+      document.getElementById('doc-filter-project')?.addEventListener('change', (e) => {
+        this.activeDocProjectFilter = e.target.value;
+        this.updateDocumentsTable();
+      });
+      document.getElementById('doc-filter-tag')?.addEventListener('change', (e) => {
+        this.activeDocTagFilter = e.target.value;
+        this.updateDocumentsTable();
+      });
+      document.getElementById('doc-filter-pinned')?.addEventListener('click', (e) => {
+        this.activeDocPinnedOnly = !this.activeDocPinnedOnly;
+        e.currentTarget.classList.toggle('active', this.activeDocPinnedOnly);
         this.updateDocumentsTable();
       });
 
@@ -2987,6 +3568,17 @@
           this.activeDocValTypeFilter = '';
         }
 
+        const modeCounts = { spec: 0, breakdown: 0, hybrid: 0 };
+        (this.documents || []).forEach(d => {
+          const m = d.docMode || (this.computeDocMode ? this.computeDocMode(d) : 'spec');
+          if (modeCounts[m] !== undefined) modeCounts[m]++;
+        });
+        const modeChips = [
+          { key: '', label: 'All Mode', count: this.documents.length },
+          { key: 'spec', label: '📄 Specs', count: modeCounts.spec },
+          { key: 'breakdown', label: '🧩 Breakdowns', count: modeCounts.breakdown },
+          { key: 'hybrid', label: '⚡ Hybrid', count: modeCounts.hybrid }
+        ];
         const valTypes = [
           { key: '', label: 'All Documents', count: this.documents.length },
           ...allTypes.map(t => ({
@@ -2996,14 +3588,25 @@
           }))
         ];
 
-        chipsBar.innerHTML = valTypes.map(vt => `
-          <button type="button" class="filter-chip ${(this.activeDocValTypeFilter || '') === vt.key ? 'active' : ''}" data-valtype="${this.escapeHtml(vt.key)}">
+        chipsBar.innerHTML = modeChips.map(mc => `
+          <button type="button" class="filter-chip doc-mode-chip ${(this.activeDocModeFilter || '') === mc.key ? 'active' : ''}" data-docmode="${mc.key}">
+            <span>${mc.label}</span>
+            <span class="filter-chip-count">${mc.count}</span>
+          </button>
+        `).join('') + '<span class="filter-chips-divider"></span>' + valTypes.map(vt => `
+          <button type="button" class="filter-chip doc-type-chip ${(this.activeDocValTypeFilter || '') === vt.key ? 'active' : ''}" data-valtype="${this.escapeHtml(vt.key)}">
             <span>${vt.label}</span>
             <span class="filter-chip-count">${vt.count}</span>
           </button>
         `).join('');
 
-        chipsBar.querySelectorAll('.filter-chip').forEach(btn => {
+        chipsBar.querySelectorAll('.doc-mode-chip').forEach(btn => {
+          btn.addEventListener('click', () => {
+            this.activeDocModeFilter = btn.dataset.docmode;
+            this.updateDocumentsTable();
+          });
+        });
+        chipsBar.querySelectorAll('.doc-type-chip').forEach(btn => {
           btn.addEventListener('click', () => {
             this.activeDocValTypeFilter = btn.dataset.valtype;
             this.updateDocumentsTable();
@@ -3012,12 +3615,17 @@
       }
 
       const filtered = this.documents.filter(doc => {
+        const docMode = doc.docMode || (this.computeDocMode ? this.computeDocMode(doc) : 'spec');
+        const matchesMode = !this.activeDocModeFilter || docMode === this.activeDocModeFilter;
         const docValType = doc.validationType || doc.documentType || '';
         const matchesValType = !this.activeDocValTypeFilter || docValType === this.activeDocValTypeFilter;
         const matchesStatus = !statusFilter || doc.status === statusFilter;
         const matchesTeam = !teamFilter || (doc.team && doc.team.toLowerCase() === teamFilter.toLowerCase());
         const matchesUser = !userFilter || (doc.usernames && doc.usernames.some(u => (u || '').toLowerCase() === userFilter.toLowerCase())) || ((doc.owner || '').toLowerCase() === userFilter.toLowerCase());
         const matchesProfile = !profileFilter || (doc.teamProfile === profileFilter);
+        const matchesProject = !this.activeDocProjectFilter || (doc.projectId === this.activeDocProjectFilter);
+        const matchesTag = !this.activeDocTagFilter || (Array.isArray(doc.tags) && doc.tags.includes(this.activeDocTagFilter));
+        const matchesPinned = !this.activeDocPinnedOnly || Boolean(doc.pinned);
         
         const matchesSearch = !search || 
           (doc.title && doc.title.toLowerCase().includes(search)) ||
@@ -3027,9 +3635,10 @@
           (doc.team && doc.team.toLowerCase().includes(search)) ||
           (doc.usernames && doc.usernames.some(u => (u || '').toLowerCase().includes(search))) ||
           (doc.businessDomain && doc.businessDomain.toLowerCase().includes(search)) ||
+          (Array.isArray(doc.tags) && doc.tags.some(t => t.toLowerCase().includes(search))) ||
           (doc.sqlQueries && doc.sqlQueries.some(q => (q.query || '').toLowerCase().includes(search)));
 
-        return matchesValType && matchesStatus && matchesTeam && matchesUser && matchesProfile && matchesSearch;
+        return matchesMode && matchesValType && matchesStatus && matchesTeam && matchesUser && matchesProfile && matchesProject && matchesTag && matchesPinned && matchesSearch;
       });
 
       const container = document.getElementById('documents-table-container');
@@ -3067,8 +3676,13 @@
                 return `
                 <tr>
                   <td>
-                    <strong>${this.escapeHtml(doc.title || 'Untitled')}</strong>
-                    <div style="font-size: 11px; color: var(--text-muted);">${doc.id}</div>
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      ${doc.pinned ? `<span title="Pinned" style="color:#f59e0b;">★</span>` : ''}
+                      <strong>${this.escapeHtml(doc.title || 'Untitled')}</strong>
+                      ${this.getDocModeBadgeHtml ? this.getDocModeBadgeHtml(doc) : ''}
+                      ${(() => { const pr = this.getProjectById ? this.getProjectById(doc.projectId) : null; return pr ? `<span class="doc-project-pill" style="border-color:${this.escapeHtml(pr.color || '#5B5CE6')};">${this.escapeHtml(pr.icon || '📁')} ${this.escapeHtml(pr.name)}</span>` : ''; })()}
+                    </div>
+                    <div style="font-size: 11px; color: var(--text-muted);">${doc.id}${(doc.breakdown && Array.isArray(doc.breakdown.items) && doc.breakdown.items.length > 0 && (doc.docMode === 'breakdown' || doc.docMode === 'hybrid')) ? ` • ${doc.breakdown.items.length} breakdown items` : ''}${(Array.isArray(doc.tags) && doc.tags.length > 0) ? ` • ${doc.tags.map(t => `<span class="doc-tag-pill">#${this.escapeHtml(t)}</span>`).join(' ')}` : ''}</div>
                   </td>
                   <td>
                     <span class="badge badge-info">${this.escapeHtml(doc.validationType || doc.documentType || 'Specification')}</span>
@@ -3156,6 +3770,11 @@
                         </div>
                       </div>
 
+                      <!-- Presentation Mode Quick Button -->
+                      <button type="button" class="btn btn-outline btn-sm btn-doc-action-present" data-id="${doc.id}" title="Presentation / Walkthrough Mode">
+                        📽️
+                      </button>
+
                       <!-- Primary Edit Button -->
                       <button class="btn btn-primary btn-sm btn-doc-action-edit" data-id="${doc.id}" title="Edit Document">
                         ✏️ Edit
@@ -3188,6 +3807,13 @@
       });
 
       // Action Handlers
+      container.querySelectorAll('.btn-doc-action-present').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const doc = this.documents.find(d => d.id === btn.dataset.id);
+          if (doc) this.openPresentationMode?.(doc);
+        });
+      });
+
       container.querySelectorAll('.btn-doc-action-edit').forEach(btn => {
         btn.addEventListener('click', () => {
           const doc = this.documents.find(d => d.id === btn.dataset.id);
@@ -3247,46 +3873,32 @@
       });
     },
 
-    getEditorTabsList(docProfileKey) {
-      return [
-        { key: 'tab-meta', num: 1, title: '1. Overview & Metadata', shortTitle: 'Overview', desc: 'Identity, taxonomy & domain', icon: '📄' },
-        { key: 'tab-sources', num: 2, title: '2. Data Sources & Mappings', shortTitle: 'Sources', desc: 'Catalogs, schemas & columns', icon: '🗄️' },
-        { 
-          key: 'tab-rules', 
-          num: 3, 
-          title: docProfileKey === 'data_analysis' ? '3. Metrics & Dimensions' : docProfileKey === 'data_engineering' ? '3. Pipeline Rules & SLAs' : docProfileKey === 'data_modelling' ? '3. Entities & Attributes' : '3. Validation Rules', 
-          shortTitle: 'Rules',
-          desc: 'Assertions, thresholds & criteria', 
-          icon: '🛡️' 
-        },
-        { 
-          key: 'tab-sql', 
-          num: 4, 
-          title: docProfileKey === 'data_analysis' ? '4. Analytical Queries' : docProfileKey === 'data_engineering' ? '4. Transformation SQL' : docProfileKey === 'data_modelling' ? '4. DDL & Schema Queries' : '4. SQL Query & Workbench', 
+    getEditorTabsList(docProfileKey, doc) {
+      const d = doc || this.currentDoc;
+      const mods = (d && Array.isArray(d.enabledModules) && d.enabledModules.length > 0)
+        ? d.enabledModules
+        : ['meta', 'sources', 'sql', 'screenshots', 'governance', 'notes'];
+      const raw = [
+        { key: 'tab-meta', mod: 'meta', title: 'Overview & Metadata', shortTitle: 'Overview', desc: 'Identity, taxonomy & domain', icon: '📄' },
+        { key: 'tab-breakdown', mod: 'breakdown', title: 'Breakdown Structure', shortTitle: 'Breakdown', desc: 'Draggable hierarchy, actions & RAID', icon: '🌳' },
+        { key: 'tab-sources', mod: 'sources', title: 'Data Sources', shortTitle: 'Sources', desc: 'Target table paths & dependencies', icon: '🗄️' },
+        {
+          key: 'tab-sql',
+          mod: 'sql',
+          title: docProfileKey === 'data_analysis' ? 'Analytical Queries' : docProfileKey === 'data_engineering' ? 'Transformation SQL' : docProfileKey === 'data_modelling' ? 'DDL & Schema Queries' : 'SQL Query & Workbench',
           shortTitle: 'SQL Workbench',
-          desc: 'Query assertions & runtime notes', 
-          icon: '⚡' 
+          desc: 'Queries & runtime notes',
+          icon: '⚡'
         },
-        { key: 'tab-screenshots', num: 5, title: '5. Screenshots & Evidence', shortTitle: 'Evidence', desc: 'Execution proofs & captures', icon: '📷' },
-        { 
-          key: 'tab-executions', 
-          num: 6, 
-          title: docProfileKey === 'data_analysis' ? '6. Query Runs & Results' : docProfileKey === 'data_engineering' ? '6. Pipeline Runs & SLAs' : docProfileKey === 'data_modelling' ? '6. Schema Runs' : '6. Executions & Results', 
-          shortTitle: 'Executions',
-          desc: 'Execution logs & defect metrics', 
-          icon: '📊' 
-        },
-        { 
-          key: 'tab-issues', 
-          num: 7, 
-          title: docProfileKey === 'data_analysis' ? '7. Insights & Action Items' : docProfileKey === 'data_engineering' ? '7. Incidents & Runbooks' : docProfileKey === 'data_modelling' ? '7. Schema Drift' : '7. Remediation & Issues', 
-          shortTitle: 'Remediation',
-          desc: 'Defects, RCA & action plans', 
-          icon: '⚠️' 
-        },
-        { key: 'tab-governance', num: 8, title: '8. Versions & Approvals', shortTitle: 'Governance', desc: 'Peer sign-offs & audit history', icon: '✅' },
-        { key: 'tab-notes', num: 9, title: '9. Notes', shortTitle: 'Notes', desc: 'Documentation notes & rich text editor', icon: '📝' }
+        { key: 'tab-screenshots', mod: 'screenshots', title: 'Screenshots & Evidence', shortTitle: 'Evidence', desc: 'Execution proofs & captures', icon: '📷' },
+        { key: 'tab-governance', mod: 'governance', title: 'Versions & Approvals', shortTitle: 'Governance', desc: 'Peer sign-offs & audit history', icon: '✅' },
+        { key: 'tab-notes', mod: 'notes', title: 'Notes', shortTitle: 'Notes', desc: 'Documentation notes & rich text editor', icon: '📝' }
       ];
+      const visible = raw.filter(t => mods.includes(t.mod));
+      return visible.map((t, i) => {
+        const cleanTitle = String(t.title || '').replace(/^\d+\.\s*/, '');
+        return Object.assign({}, t, { num: i + 1, title: `${i + 1}. ${cleanTitle}` });
+      });
     },
 
     getTabStatus(doc, tabKey) {
@@ -3299,15 +3911,12 @@
           return { isComplete: false, isWarning: true, label: !hasTitle ? 'Title needed' : 'ID needed' };
         }
         case 'tab-sources': {
-          const hasSys = Boolean(doc.dataSource?.system && doc.dataSource.system.trim());
-          const hasMaps = Array.isArray(doc.dataSource?.mappings) && doc.dataSource.mappings.length > 0;
-          if (hasSys || hasMaps) return { isComplete: true, isWarning: false, label: hasMaps ? `${doc.dataSource.mappings.length} cols` : 'Ready' };
+          const entries = this.normalizeDocTableEntries ? this.normalizeDocTableEntries(doc) : (doc.dataSource?.tableEntries || []);
+          const tblCount = entries.length || (Array.isArray(doc.dataSource?.tables) ? doc.dataSource.tables.filter(Boolean).length : 0);
+          if (tblCount > 0) {
+            return { isComplete: true, isWarning: false, label: `${tblCount} table${tblCount === 1 ? '' : 's'}` };
+          }
           return { isComplete: false, isWarning: false, label: 'Optional' };
-        }
-        case 'tab-rules': {
-          const ruleCount = (doc.rules?.length || 0) + (doc.catalogRules?.length || 0);
-          if (ruleCount > 0) return { isComplete: true, isWarning: false, label: `${ruleCount} rules` };
-          return { isComplete: false, isWarning: false, label: '0 rules' };
         }
         case 'tab-sql': {
           const hasSql = Boolean(doc.sqlQuery && doc.sqlQuery.trim());
@@ -3318,17 +3927,13 @@
           const count = (doc.screenshots || []).length;
           return { isComplete: count > 0, isWarning: false, label: count > 0 ? `${count} proofs` : 'None' };
         }
-        case 'tab-executions': {
-          const count = (doc.executions || []).length;
-          return { isComplete: count > 0, isWarning: false, label: count > 0 ? `${count} runs` : 'No runs' };
-        }
-        case 'tab-issues': {
-          const count = (doc.issues || []).length;
-          return { isComplete: false, isWarning: count > 0, label: count > 0 ? `${count} open` : 'Clean' };
-        }
         case 'tab-governance': {
           const hasVersion = Boolean(doc.version);
           return { isComplete: hasVersion, isWarning: false, label: `v${doc.version || '1.0'}` };
+        }
+        case 'tab-breakdown': {
+          const cnt = (doc.breakdown && Array.isArray(doc.breakdown.items)) ? doc.breakdown.items.length : 0;
+          return { isComplete: cnt > 0, isWarning: false, label: cnt > 0 ? `${cnt} items` : 'Empty' };
         }
         case 'tab-notes': {
           const stripped = (doc.notes || '').replace(/<[^>]+>/g, '').replace(/&nbsp;/g, ' ').trim();
@@ -3352,16 +3957,15 @@
       const percent = Math.round((completedCount / tabs.length) * 100);
 
       return `
-        <aside class="editor-stepper-rail ${isCollapsed ? 'collapsed' : ''}" id="editor-stepper-rail" aria-label="Specification Steps Rail">
+        <aside class="editor-stepper-rail studio-outline-rail ${isCollapsed ? 'collapsed' : ''}" id="editor-stepper-rail" aria-label="Document Outline">
           <div class="editor-stepper-header">
             <div class="editor-stepper-title-box">
-              <span class="stepper-title-icon">📋</span>
               <div class="stepper-title-text">
-                <span class="stepper-title-heading">Specification Flow</span>
-                <span class="stepper-title-sub" id="stepper-completion-sub">${completedCount} of ${tabs.length} Ready</span>
+                <span class="stepper-title-eyebrow">OUTLINE</span>
+                <span class="stepper-title-sub" id="stepper-completion-sub">${completedCount} / ${tabs.length} ready</span>
               </div>
             </div>
-            <button type="button" class="btn-rail-collapse" id="btn-collapse-stepper-rail" title="${isCollapsed ? 'Expand Steps Rail' : 'Collapse Steps Rail'}" aria-label="Toggle Steps Rail">
+            <button type="button" class="btn-rail-collapse" id="btn-collapse-stepper-rail" title="${isCollapsed ? 'Expand Outline' : 'Collapse Outline'}" aria-label="Toggle Outline">
               <span class="rail-collapse-icon">◀</span>
             </button>
           </div>
@@ -3370,9 +3974,7 @@
             ${tabs.map(t => {
               const isActive = t.key === activeTab;
               const status = this.getTabStatus(doc, t.key);
-              const pKey = (doc && doc.teamProfile) || this.getActiveProfileKey() || 'data_quality';
-              const addons = this.getTabAddons(t.key, pKey);
-              const activeAddonsCount = addons.filter(a => this.isAddonActive(doc, a.id)).length;
+              const showBadge = status.label && !['Optional', 'None', 'No SQL', 'No runs', 'Clean', '0 rules', 'Empty'].includes(status.label);
 
               let orbClass = '';
               let orbContent = `${t.num}`;
@@ -3385,20 +3987,10 @@
               }
 
               return `
-                <button type="button" class="stepper-step-item ${isActive ? 'active' : ''}" data-tab="${t.key}" title="${this.escapeHtml(t.title)} — ${this.escapeHtml(t.desc)}">
-                  <div class="stepper-step-orb ${orbClass}">
-                    ${orbContent}
-                  </div>
-                  <div class="stepper-step-info">
-                    <div class="stepper-step-label-row">
-                      <span class="stepper-step-label">${this.escapeHtml(t.title)}</span>
-                      <div class="stepper-step-pills">
-                        ${activeAddonsCount > 0 ? `<span class="stepper-addon-pill" title="${activeAddonsCount} active addons">🎡 ${activeAddonsCount}</span>` : ''}
-                        ${status.label ? `<span class="stepper-status-pill ${status.isComplete ? 'ready' : (status.isWarning ? 'warn' : '')}">${this.escapeHtml(status.label)}</span>` : ''}
-                      </div>
-                    </div>
-                    <span class="stepper-step-desc">${this.escapeHtml(t.desc)}</span>
-                  </div>
+                <button type="button" class="stepper-step-item ${isActive ? 'active' : ''}" data-tab="${t.key}" title="${this.escapeHtml(t.title)}">
+                  <span class="stepper-step-orb ${orbClass}">${orbContent}</span>
+                  <span class="stepper-step-label">${this.escapeHtml(t.shortTitle || t.title)}</span>
+                  ${showBadge ? `<span class="stepper-status-pill ${status.isComplete ? 'ready' : (status.isWarning ? 'warn' : '')}">${this.escapeHtml(status.label)}</span>` : ''}
                 </button>
               `;
             }).join('')}
@@ -3410,8 +4002,10 @@
             </div>
             <div class="stepper-progress-label">
               <span class="stepper-progress-percent" id="stepper-progress-percent">${percent}% Ready</span>
-              <span>Draft Quality Score</span>
             </div>
+            <button type="button" class="btn-rail-customize" id="btn-rail-customize-sections" title="Show or hide document sections">
+              ＋ Customize sections
+            </button>
           </div>
         </aside>
       `;
@@ -3554,44 +4148,42 @@
       const defaultDocType = (profile.documentTypes && profile.documentTypes[0]) || "Data Quality Validation Rules";
 
       if (!this.currentDoc) {
-        // Create new empty document structure
+        // Create clean blank document structure (no demo/default values)
         const now = new Date().toISOString();
-        const genId = 'DOC-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + Math.floor(1000 + Math.random() * 9000);
-        const defaultAuthorInfo = this.getUserInfo();
-        const defaultAuthorName = defaultAuthorInfo.username || "";
+        const genId = 'DOC-' + now.slice(0, 10).replace(/-/g, '') + '-' + Math.floor(1000 + Math.random() * 9000);
         this.currentDoc = {
           id: genId,
           title: "",
           teamProfile: docProfileKey,
           teamAttributes: {},
-          validationType: defaultType,
-          team: profile.name,
-          usernames: defaultAuthorName ? [defaultAuthorName] : [],
-          activeSections: ['quick_types', 'bulk_import', 'catalog_picker', 'custom_rule_builder'],
+          validationType: "",
+          team: "",
+          usernames: [],
+          activeSections: [],
           dynamicInputs: [],
           validatedModels: [],
           validatedTables: [],
           screenshots: [],
-          documentType: defaultDocType,
+          documentType: "",
           businessDomain: "",
-          owner: defaultAuthorName,
+          owner: "",
           reviewer: "",
           status: "Draft",
           priority: "Medium",
-          executionFrequency: "Daily",
+          executionFrequency: "",
           version: "1.0",
           createdAt: now,
           updatedAt: now,
           executiveSummary: "",
           businessObjective: "",
           userInfo: {
-            username: defaultAuthorInfo.username || null,
-            useremail: defaultAuthorInfo.useremail || null,
-            userphone: defaultAuthorInfo.userphone || null
+            username: null,
+            useremail: null,
+            userphone: null
           },
-          username: defaultAuthorInfo.username || null,
-          useremail: defaultAuthorInfo.useremail || null,
-          userphone: defaultAuthorInfo.userphone || null,
+          username: null,
+          useremail: null,
+          userphone: null,
           dataSource: {
             system: "",
             catalog: "",
@@ -3606,32 +4198,17 @@
           sqlDialect: "Trino",
           sqlQuery: "",
           sqlNotes: "",
-          sqlQueries: [
-            {
-              id: "Q-1",
-              title: "Primary Trino Validation Query",
-              dialect: "Trino",
-              query: "",
-              notes: ""
-            }
-          ],
+          sqlQueries: [],
           expectedResult: "",
           actualResult: "",
-          threshold: "0",
+          threshold: "",
           remediation: "",
           rules: [],
           executions: [],
           issues: [],
           approvals: [],
           notes: "",
-          versionHistory: [
-            {
-              version: "1.0",
-              createdAt: now,
-              author: defaultAuthorName,
-              summary: "Initial Document Creation"
-            }
-          ]
+          versionHistory: []
         };
 
         // If template was selected
@@ -3642,6 +4219,9 @@
         this.currentDoc._originalId = this.currentDoc.id;
       }
 
+      if (this.currentDoc && typeof this.ensureUnifiedDocStructure === 'function') {
+        this.ensureUnifiedDocStructure(this.currentDoc);
+      }
       if (this.currentDoc) {
         if (!this.currentDoc.teamProfile) this.currentDoc.teamProfile = docProfileKey;
         if (!this.currentDoc.teamAttributes || typeof this.currentDoc.teamAttributes !== 'object') {
@@ -3671,16 +4251,8 @@
         if (!Array.isArray(this.currentDoc.validatedModels)) this.currentDoc.validatedModels = [];
         if (!Array.isArray(this.currentDoc.validatedTables)) this.currentDoc.validatedTables = [];
         if (!Array.isArray(this.currentDoc.screenshots)) this.currentDoc.screenshots = [];
-        if (!this.currentDoc.sqlQueries || !Array.isArray(this.currentDoc.sqlQueries) || this.currentDoc.sqlQueries.length === 0) {
-          this.currentDoc.sqlQueries = [
-            {
-              id: "Q-1",
-              title: "Primary Trino Validation Query",
-              dialect: this.currentDoc.sqlDialect || "Trino",
-              query: this.currentDoc.sqlQuery || "",
-              notes: this.currentDoc.sqlNotes || ""
-            }
-          ];
+        if (!Array.isArray(this.currentDoc.sqlQueries)) {
+          this.currentDoc.sqlQueries = [];
         }
         if (typeof this.currentDoc.notes !== 'string') {
           this.currentDoc.notes = "";
@@ -3692,24 +4264,24 @@
       const isStepperCollapsed = localStorage.getItem('dqd_editor_stepper_collapsed') === 'true';
 
       container.innerHTML = `
-        <!-- Action Header Bar -->
-        <div class="editor-action-header">
-          <div class="editor-action-header-left">
-            <button class="btn btn-outline btn-sm btn-editor-back" id="editor-btn-cancel" title="Discard unsaved changes and return to documents list">
-              <span style="font-size: 13px; line-height: 1;">&larr;</span> Back
+        <!-- Single Clean Unified Studio Header Bar -->
+        <div class="editor-action-header studio-header-bar" id="unified-modular-bar">
+          <div class="editor-action-header-left studio-header-left">
+            <button class="btn btn-outline btn-sm btn-editor-back" id="editor-btn-cancel" title="Return to documents list">
+              &larr;
             </button>
-            <div class="inline-doc-id-box" title="Click to edit Document ID inline (e.g. DOC-20261011-7927)">
-              <label for="doc-input-id" style="font-size: 11px; text-transform: uppercase; font-weight: 700; color: var(--text-muted); margin: 0; user-select: none;">DOC ID:</label>
+            <div class="inline-doc-id-box studio-id-chip" title="Click to edit Document ID inline">
               <input type="text" id="doc-input-id" value="${this.escapeHtml(doc.id || '')}" 
                 placeholder="DOC-YYYYMMDD-XXXX" 
-                title="Click to inline edit Document Name / ID (e.g. DOC-20261011-7927)"
                 spellcheck="false" autocomplete="off">
-              <span style="font-size: 12px; opacity: 0.7; pointer-events: none; margin-left: 2px;" title="Inline editable">✏️</span>
             </div>
-            <span class="badge ${doc.status === 'Approved' ? 'badge-passed' : 'badge-status-draft'}">${doc.status}</span>
-            <span style="font-size: 12px; color: var(--text-muted); font-weight: 600;">v${doc.version || '1.0'}</span>
+            <span class="badge ${doc.status === 'Approved' ? 'badge-passed' : 'badge-status-draft'}">${this.escapeHtml(doc.status || 'Draft')}</span>
+            <span class="studio-version-chip">v${this.escapeHtml(doc.version || '1.0')}</span>
           </div>
-          <div class="editor-action-btns">
+          <div class="studio-header-center">
+            ${typeof this.renderStudioControlsHtml === 'function' ? this.renderStudioControlsHtml(doc) : ''}
+          </div>
+          <div class="editor-action-btns studio-header-right">
             <!-- Actions Dropdown -->
             <div class="dropdown editor-dropdown" id="dropdown-editor-actions">
               <button type="button" class="btn btn-outline btn-sm dropdown-toggle" id="btn-dropdown-editor-actions" aria-haspopup="true" aria-expanded="false" title="Document operations & utilities">
@@ -3723,6 +4295,13 @@
                   <div class="dropdown-item-content">
                     <span class="dropdown-item-title">Share Markdown</span>
                     <span class="dropdown-item-desc">Copy summary for Slack, Teams or Email</span>
+                  </div>
+                </button>
+                <button type="button" class="dropdown-item" id="editor-btn-save-as-template" title="Save this document structure as a reusable Dashboard template">
+                  <span class="dropdown-item-icon">⭐</span>
+                  <div class="dropdown-item-content">
+                    <span class="dropdown-item-title">Save as Template</span>
+                    <span class="dropdown-item-desc">Reuse sections, tables &amp; SQL from Dashboard</span>
                   </div>
                 </button>
                 <button type="button" class="dropdown-item" id="editor-btn-clone" title="Clone as a new independent document">
@@ -3760,6 +4339,35 @@
               </button>
               <div class="dropdown-menu dropdown-menu-right" id="menu-editor-export">
                 <div class="dropdown-header">Export & Distribution</div>
+                <button type="button" class="dropdown-item" id="editor-btn-pdf-theme" title="Customize PDF cover layout, accent color, logo & watermark">
+                  <span class="dropdown-item-icon">🎨</span>
+                  <div class="dropdown-item-content">
+                    <span class="dropdown-item-title">PDF Branding &amp; Cover Theme</span>
+                    <span class="dropdown-item-desc">Layout, accent palette, watermark &amp; logo</span>
+                  </div>
+                </button>
+                <button type="button" class="dropdown-item" id="editor-btn-export-pack" title="Export as Notion Markdown, Confluence Wiki, Word (.docx), or Printable HTML">
+                  <span class="dropdown-item-icon">📦</span>
+                  <div class="dropdown-item-content">
+                    <span class="dropdown-item-title">Smart Export Pack</span>
+                    <span class="dropdown-item-desc">Word (.docx), Notion, Confluence &amp; HTML</span>
+                  </div>
+                </button>
+                <button type="button" class="dropdown-item" id="editor-btn-preview-pdf" title="Preview rendered PDF report inside the app before downloading">
+                  <span class="dropdown-item-icon">👁️</span>
+                  <div class="dropdown-item-content">
+                    <span class="dropdown-item-title">Preview PDF Live</span>
+                    <span class="dropdown-item-desc">Inspect rendered pages before saving</span>
+                  </div>
+                </button>
+                <button type="button" class="dropdown-item" id="editor-btn-compare-doc" title="Compare this document side-by-side against another saved document">
+                  <span class="dropdown-item-icon">⚖️</span>
+                  <div class="dropdown-item-content">
+                    <span class="dropdown-item-title">Compare Documents</span>
+                    <span class="dropdown-item-desc">Diff rules, SQL queries & metadata</span>
+                  </div>
+                </button>
+                <div class="dropdown-divider"></div>
                 <button type="button" class="dropdown-item" id="editor-btn-pdf-only" title="Generate and download official PDF Report only (without .dldoc file)">
                   <span class="dropdown-item-icon">📄</span>
                   <div class="dropdown-item-content">
@@ -3787,6 +4395,19 @@
               </div>
             </div>
 
+            <!-- Pin & Presentation Mode Controls -->
+            <button type="button" class="btn btn-outline btn-sm ${doc.pinned ? 'active' : ''}" id="editor-btn-pin-doc" title="${doc.pinned ? 'Unpin document' : 'Pin document'}">
+              ${doc.pinned ? '★' : '☆'}
+            </button>
+            <button type="button" class="btn btn-outline btn-sm" id="editor-btn-present-mode" title="Launch Stakeholder Presentation Mode">
+              📽️ Present
+            </button>
+
+            <!-- Split-Screen Live Preview Toggle -->
+            <button type="button" class="btn btn-outline btn-sm ${this._editorSplitPreview ? 'active' : ''}" id="editor-btn-split-preview" title="Toggle live side-by-side preview">
+              ◫ Preview
+            </button>
+
             <!-- Primary Save Button -->
             <button class="btn btn-primary btn-sm" id="editor-btn-save" title="Save document to local storage (Ctrl+S)">
               💾 Save Document <kbd class="editor-save-kbd">Ctrl+S</kbd>
@@ -3795,9 +4416,14 @@
         </div>
 
         <!-- Stepper Rail & Main Content Layout -->
-        <div class="editor-workspace-layout ${isStepperCollapsed ? 'stepper-collapsed' : ''}" id="editor-workspace-layout">
+        <div class="editor-workspace-layout ${isStepperCollapsed ? 'stepper-collapsed' : ''} ${this._editorSplitPreview ? 'split-preview-active' : ''}" id="editor-workspace-layout">
           ${this.renderEditorStepperRailHtml(doc, activeTab, docProfileKey)}
           <main class="editor-workspace-content" id="editor-workspace-content">
+
+        <!-- TAB: UNIFIED BREAKDOWN STRUCTURE (Optional Modular Block) -->
+        <div class="tab-pane ${activeTab === 'tab-breakdown' ? 'active' : ''}" id="tab-breakdown">
+          ${typeof this.renderUnifiedBreakdownTabHtml === 'function' ? this.renderUnifiedBreakdownTabHtml(doc) : ''}
+        </div>
 
         <!-- TAB 1: METADATA & SPECIFICATION -->
         <div class="tab-pane ${activeTab === 'tab-meta' ? 'active' : ''}" id="tab-meta">
@@ -3883,6 +4509,21 @@
                 <div class="form-group" style="margin-bottom: 0;">
                   <label for="doc-input-frequency" class="form-label" style="font-weight: 600; font-size: 12px;">Execution Cadence</label>
                   <input type="text" id="doc-input-frequency" class="form-control" list="dl-frequencies" value="${this.escapeHtml(doc.executionFrequency || '')}" placeholder="e.g. Daily at 04:00 UTC, Real-Time Microbatch">
+                </div>
+              </div>
+
+              <!-- Project / Folder & Tags Row -->
+              <div class="grid-cols-2" style="margin-top: 16px; padding-top: 14px; border-top: 1px dashed var(--surface-border);">
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label for="doc-input-project" class="form-label" style="font-weight: 600; font-size: 12px;">Project / Folder</label>
+                  <select id="doc-input-project" class="form-control">
+                    <option value="">No Project (Unassigned)</option>
+                    ${(this.projects || []).map(p => `<option value="${this.escapeHtml(p.id)}" ${doc.projectId === p.id ? 'selected' : ''}>${this.escapeHtml(p.icon || '📁')} ${this.escapeHtml(p.name)}</option>`).join('')}
+                  </select>
+                </div>
+                <div class="form-group" style="margin-bottom: 0;">
+                  <label for="doc-input-tags" class="form-label" style="font-weight: 600; font-size: 12px;">Tags (comma separated)</label>
+                  <input type="text" id="doc-input-tags" class="form-control" value="${this.escapeHtml((Array.isArray(doc.tags) ? doc.tags : []).join(', '))}" placeholder="e.g. finance, migration, q1">
                 </div>
               </div>
             </div>
@@ -4249,11 +4890,11 @@
                 <div class="grid-cols-3">
                   <div class="form-group" style="margin-bottom: 0;">
                     <label for="doc-input-username" class="form-label" style="font-size: 11.5px; font-weight: 600;">Author Username / Name</label>
-                    <input type="text" id="doc-input-username" class="form-control form-control-sm" value="${this.escapeHtml(docUser.username || '')}" placeholder="e.g. ${this.escapeHtml(docUser.username || 'Alaa Mohamed')}">
+                    <input type="text" id="doc-input-username" class="form-control form-control-sm" value="${this.escapeHtml(docUser.username || '')}" placeholder="e.g. ${this.escapeHtml(docUser.username || 'Jane Doe')}">
                   </div>
                   <div class="form-group" style="margin-bottom: 0;">
                     <label for="doc-input-useremail" class="form-label" style="font-size: 11.5px; font-weight: 600;">Author Corporate Email</label>
-                    <input type="email" id="doc-input-useremail" class="form-control form-control-sm" value="${this.escapeHtml(docUser.useremail || '')}" placeholder="e.g. ${this.escapeHtml(docUser.useremail || 'alaa.mohamed@company.com')}">
+                    <input type="email" id="doc-input-useremail" class="form-control form-control-sm" value="${this.escapeHtml(docUser.useremail || '')}" placeholder="e.g. ${this.escapeHtml(docUser.useremail || 'analyst@company.com')}">
                   </div>
                   <div class="form-group" style="margin-bottom: 0;">
                     <label for="doc-input-userphone" class="form-label" style="font-size: 11.5px; font-weight: 600;">Author Phone / Contact</label>
@@ -4266,9 +4907,9 @@
           ${this.renderStepperPaneFooterHtml('tab-meta', docProfileKey)}
         </div>
 
-        <!-- TAB 2: DATA SOURCES & MAPPINGS -->
+        <!-- TAB 2: DATA SOURCES -->
         <div class="tab-pane ${activeTab === 'tab-sources' ? 'active' : ''}" id="tab-sources">
-          ${this.renderTabAddonsBarHtml('tab-sources', '2. Data Sources & Mappings', doc)}
+          ${this.renderTabAddonsBarHtml('tab-sources', '2. Data Sources', doc)}
           
           <div class="card" style="margin-bottom: 20px;">
             <div class="card-header" style="justify-content: space-between; align-items: center; background: var(--surface-alt); padding: 12px 20px;">
@@ -4276,45 +4917,33 @@
                 <span style="font-size: 18px;">🗄️</span>
                 <div>
                   <span class="card-title" style="font-size: 15px; font-weight: 700; margin: 0;">1. Data Source Specification</span>
-                  <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Primary origin platform and target physical assets</div>
+                  <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Add one or more target table paths (e.g. <code>hive.raw.table_name</code>)</div>
                 </div>
+              </div>
+              <div style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
+                <button type="button" id="btn-pull-tables-from-sql" class="btn btn-outline btn-xs" title="Extract table paths referenced in SQL queries">⚡ Pull from SQL</button>
+                <button type="button" id="btn-src-table-impact" class="btn btn-outline btn-xs" title="Search where a table is used across all documents">🔍 Impact</button>
+                <span class="badge badge-info" id="src-table-count-badge">${(this.normalizeDocTableEntries(doc) || []).length} table${(this.normalizeDocTableEntries(doc) || []).length === 1 ? '' : 's'}</span>
+                <button type="button" id="btn-add-src-table-header" class="btn btn-outline btn-xs" title="Add Target Table Path" aria-label="Add Target Table Path">+</button>
               </div>
             </div>
             <div class="card-body">
-              <div class="grid-cols-2">
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label class="form-label required">Source System</label>
-                  <input type="text" id="doc-input-src-system" class="form-control" list="dl-systems" value="${this.escapeHtml(doc.dataSource?.system || '')}" placeholder="e.g. Snowflake EDW / Salesforce CRM">
+              <div class="src-quick-add-row">
+                <div class="form-group" style="margin-bottom: 0; flex: 1; min-width: 0;">
+                  <label class="form-label required" for="doc-input-src-tables">Target Table Path</label>
+                  <input type="text" id="doc-input-src-tables" class="form-control" list="dl-tables" value="" placeholder="e.g. hive.raw.table_name">
                 </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label class="form-label required">Target Tables / Views</label>
-                  <input type="text" id="doc-input-src-tables" class="form-control" list="dl-tables" value="${this.escapeHtml((doc.dataSource?.tables || []).join(', '))}" placeholder="e.g. DIM_CUSTOMER, FACT_EVENTS (comma separated)">
+                <div class="src-quick-add-actions">
+                  <button type="button" id="btn-add-src-table-path" class="btn btn-primary btn-sm" title="Add Target Table Path">＋ Add Path</button>
                 </div>
               </div>
+              <div class="form-hint" style="font-size: 11px; color: var(--text-muted); margin-top: 6px;">
+                Enter <code>catalog.schema.table</code>, <code>schema.table</code>, or a table name. Paste multiple paths separated by commas or newlines.
+              </div>
 
-              ${this.isAddonActive(doc, 'catalog_schema') ? `
-                <div class="addon-section-card" id="addon-card-catalog_schema" style="margin-top: 14px; background: var(--surface-alt); border: 1px dashed var(--accent-color); border-radius: var(--border-radius-sm); padding: 12px 16px;">
-                  <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                    <div style="display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--accent-color);">
-                      <span>🏢</span>
-                      <span>Database / Catalog & Schema Scope</span>
-                    </div>
-                    <button type="button" class="btn-remove-addon-card" data-tab="tab-sources" data-addon-id="catalog_schema" title="Remove and return to Addons Wheel">
-                      <span>🎡</span> Remove
-                    </button>
-                  </div>
-                  <div class="grid-cols-2">
-                    <div class="form-group" style="margin-bottom: 0;">
-                      <label class="form-label">Database / Catalog</label>
-                      <input type="text" id="doc-input-src-catalog" class="form-control" list="dl-catalogs" value="${this.escapeHtml(doc.dataSource?.catalog || '')}" placeholder="e.g. EDW_PROD">
-                    </div>
-                    <div class="form-group" style="margin-bottom: 0;">
-                      <label class="form-label">Schema</label>
-                      <input type="text" id="doc-input-src-schema" class="form-control" list="dl-schemas" value="${this.escapeHtml(doc.dataSource?.schema || '')}" placeholder="e.g. CUSTOMER">
-                    </div>
-                  </div>
-                </div>
-              ` : ''}
+              <div id="src-table-paths-list" class="src-table-paths-list">
+                ${this.renderDataSourceTableEntriesHtml(doc)}
+              </div>
 
               ${this.isAddonActive(doc, 'pipeline_dependencies') ? `
                 <div class="addon-section-card" id="addon-card-pipeline_dependencies" style="margin-top: 14px; background: var(--surface-alt); border: 1px dashed var(--accent-color); border-radius: var(--border-radius-sm); padding: 12px 16px;">
@@ -4336,189 +4965,36 @@
             </div>
           </div>
 
-          <!-- Mappings Table -->
-          <div class="card">
-            <div class="card-header" style="flex-wrap: wrap; gap: 8px; justify-content: space-between; align-items: center; background: var(--surface-alt); padding: 12px 20px;">
+          <!-- Interactive Table Lineage & Dependency Graph (#1) -->
+          <div class="card" id="card-lineage-graph" style="margin-bottom: 20px;">
+            <div class="card-header lineage-card-header">
               <div style="display: flex; align-items: center; gap: 10px;">
-                <span style="font-size: 18px;">📋</span>
+                <span style="font-size: 18px;">🕸️</span>
                 <div>
-                  <div style="display: flex; align-items: center; gap: 8px;">
-                    <span class="card-title" style="font-size: 15px; font-weight: 700; margin: 0;">2. Source-to-Target Column Mappings</span>
-                    <span style="font-size: 12px; color: var(--text-muted);" id="mappings-row-count-badge">(${(doc.dataSource?.mappings || []).length} mapped)</span>
-                  </div>
-                  <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Data lineage schema field mappings and type specifications</div>
+                  <span class="card-title" style="font-size: 15px; font-weight: 700; margin: 0;">2. Table Lineage &amp; Dependency Graph</span>
+                  <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Auto-generated from target table paths, SQL clauses &amp; breakdown stages — click any table node for impact search</div>
                 </div>
               </div>
-              <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-                ${this.isAddonActive(doc, 'bulk_import') ? `
-                  <button class="btn btn-outline btn-sm" id="btn-show-mapping-structure" title="View expected format structure & download sample templates">📋 Template</button>
-                  <button class="btn btn-outline btn-sm" id="btn-import-mappings" title="Upload JSON, Excel (.xlsx/.xls) or CSV">📥 Upload</button>
-                  <button class="btn btn-outline btn-sm" id="btn-export-mappings-xlsx" title="Export current mappings to Excel">📊 Export</button>
-                ` : ''}
-                <button class="btn btn-primary btn-sm" id="btn-quick-paste-columns" title="Paste columns separated by commas, pipes, spaces, or tabs">📋 Quick Paste</button>
-                <button class="btn btn-primary btn-sm" id="btn-add-mapping-row">➕ Add Row</button>
+              <div class="lineage-toolbar">
+                <span class="badge badge-info" id="lineage-node-count">0 nodes</span>
+                <button type="button" class="btn btn-outline btn-xs" id="btn-lineage-zoom-out" title="Zoom out">−</button>
+                <span id="lineage-zoom-label" style="font-size: 11px; min-width: 34px; text-align: center;">100%</span>
+                <button type="button" class="btn btn-outline btn-xs" id="btn-lineage-zoom-in" title="Zoom in">+</button>
+                <button type="button" class="btn btn-outline btn-xs" id="btn-lineage-zoom-reset" title="Reset zoom">100%</button>
+                <button type="button" class="btn btn-outline btn-xs" id="btn-lineage-refresh" title="Refresh graph">↻</button>
+                <button type="button" class="btn btn-outline btn-xs" id="btn-lineage-export-svg" title="Export SVG diagram">⬇ SVG</button>
               </div>
             </div>
-
-            ${this.isAddonActive(doc, 'bulk_import') ? `
-              <div class="addon-section-card" id="addon-card-bulk_import" style="background: var(--surface-alt); padding: 8px 16px; border-bottom: 1px solid var(--surface-border); display: flex; align-items: center; justify-content: space-between; font-size: 12px; color: var(--text-muted); flex-wrap: wrap; gap: 8px;">
-                <div>
-                  💡 Bulk import column mappings via <strong>JSON</strong> or <strong>Excel</strong> (<code>.xlsx</code> / <code>.csv</code>). Required headers: <code>Source Column</code>, <code>Target Column</code>, <code>Data Type</code>, <code>Transformation Logic</code>, <code>Nullable?</code>, <code>Description</code>.
-                </div>
-                <div style="display: flex; align-items: center; gap: 10px;">
-                  <a href="javascript:void(0)" id="link-show-structure-inline" style="color: var(--secondary-color); font-weight: 600; text-decoration: underline;">View Structure & Templates</a>
-                  <button type="button" class="btn-remove-addon-card" data-tab="tab-sources" data-addon-id="bulk_import" title="Hide bulk import tools"><span>🎡</span> Remove</button>
-                </div>
-              </div>
-            ` : ''}
-
-            ${this.isAddonActive(doc, 'quick_types') ? `
-              <div class="addon-section-card" id="addon-card-quick_types" style="padding: 10px 16px 0 16px; display: flex; justify-content: space-between; align-items: center;">
-                <div class="quick-types-bar" id="quick-types-bar" style="margin: 0;">
-                  <span style="font-size: 11px; font-weight: 700; color: var(--text-muted); margin-right: 4px;">⚡ Quick Trino Types:</span>
-                  <button type="button" class="btn-type-pill" data-type="VARCHAR(255)">VARCHAR</button>
-                  <button type="button" class="btn-type-pill" data-type="BIGINT">BIGINT</button>
-                  <button type="button" class="btn-type-pill" data-type="INTEGER">INTEGER</button>
-                  <button type="button" class="btn-type-pill" data-type="DECIMAL(18,2)">DECIMAL(18,2)</button>
-                  <button type="button" class="btn-type-pill" data-type="TIMESTAMP(6) WITH TIME ZONE">TIMESTAMP_TZ</button>
-                  <button type="button" class="btn-type-pill" data-type="DATE">DATE</button>
-                  <button type="button" class="btn-type-pill" data-type="BOOLEAN">BOOLEAN</button>
-                  <button type="button" class="btn-type-pill" data-type="JSON">JSON</button>
-                  <button type="button" class="btn-type-pill" data-type="ARRAY(VARCHAR)">ARRAY</button>
-                </div>
-                <button type="button" class="btn-remove-addon-card" data-tab="tab-sources" data-addon-id="quick_types" title="Hide Quick Types Bar" style="font-size: 10px; padding: 2px 6px;"><span>🎡</span> Remove</button>
-              </div>
-            ` : ''}
-
-            <div class="card-body" style="padding: 0;">
-              <div class="table-responsive">
-                <table class="table-custom" id="table-source-mappings">
-                  <thead>
-                    <tr>
-                      <th>Source Column</th>
-                      <th>Target Column</th>
-                      <th>Data Type</th>
-                      ${this.isAddonActive(doc, 'transform_rules') ? `
-                        <th>
-                          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
-                            <span>Transformation Logic</span>
-                            <button type="button" class="btn-remove-addon-card" data-tab="tab-sources" data-addon-id="transform_rules" title="Remove Transformation Rules from table" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:12px; padding:0 2px;">&times;</button>
-                          </div>
-                        </th>
-                        <th>Nullable?</th>
-                      ` : ''}
-                      ${this.isAddonActive(doc, 'column_descriptions') ? `
-                        <th>
-                          <div style="display: flex; align-items: center; justify-content: space-between; gap: 4px;">
-                            <span>Description</span>
-                            <button type="button" class="btn-remove-addon-card" data-tab="tab-sources" data-addon-id="column_descriptions" title="Remove Descriptions from table" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:12px; padding:0 2px;">&times;</button>
-                          </div>
-                        </th>
-                      ` : ''}
-                      <th></th>
-                    </tr>
-                  </thead>
-                  <tbody id="tbody-source-mappings">
-                    ${(doc.dataSource?.mappings || []).map((m, idx) => `
-                      <tr>
-                        <td><input type="text" class="form-control form-control-sm map-src-col" value="${this.escapeHtml(m.sourceCol || '')}"></td>
-                        <td><input type="text" class="form-control form-control-sm map-tgt-col" value="${this.escapeHtml(m.targetCol || '')}"></td>
-                        <td><input type="text" class="form-control form-control-sm map-data-type" list="dl-data-types" value="${this.escapeHtml(m.dataType || '')}"></td>
-                        ${this.isAddonActive(doc, 'transform_rules') ? `
-                          <td><input type="text" class="form-control form-control-sm map-rule" list="dl-transform-rules" value="${this.escapeHtml(m.rule || '')}"></td>
-                          <td>
-                            <select class="form-control form-control-sm map-nullable">
-                              <option value="NO" ${m.nullable === 'NO' ? 'selected' : ''}>NO</option>
-                              <option value="YES" ${m.nullable === 'YES' ? 'selected' : ''}>YES</option>
-                            </select>
-                          </td>
-                        ` : ''}
-                        ${this.isAddonActive(doc, 'column_descriptions') ? `
-                          <td><input type="text" class="form-control form-control-sm map-desc" value="${this.escapeHtml(m.description || '')}"></td>
-                        ` : ''}
-                        <td><button class="btn btn-outline btn-sm btn-delete-mapping-row" style="color: red;">&times;</button></td>
-                      </tr>
-                    `).join('')}
-                  </tbody>
-                </table>
-              </div>
+            <div class="card-body">
+              <div id="lineage-svg-viewport" class="lineage-svg-viewport"></div>
             </div>
           </div>
           ${this.renderStepperPaneFooterHtml('tab-sources', docProfileKey)}
         </div>
 
-        <!-- TAB 3: VALIDATION RULES -->
-        <div class="tab-pane ${activeTab === 'tab-rules' ? 'active' : ''}" id="tab-rules">
-          ${this.renderTabAddonsBarHtml('tab-rules', docProfileKey === 'data_analysis' ? '3. Metrics & Dimensions' : docProfileKey === 'data_engineering' ? '3. Pipeline Rules & SLAs' : docProfileKey === 'data_modelling' ? '3. Entities & Attributes' : '3. Validation Rules', doc)}
-          
-          <div class="card">
-            <div class="card-header" style="justify-content: space-between; align-items: center; background: var(--surface-alt); padding: 12px 20px; flex-wrap: wrap; gap: 10px;">
-              <div style="display: flex; align-items: center; gap: 10px;">
-                <span style="font-size: 18px;">🛡️</span>
-                <div>
-                  <span class="card-title" style="font-size: 15px; font-weight: 700; margin: 0;">${docProfileKey === 'data_analysis' ? 'Associated Metrics & Analytical Rules' : docProfileKey === 'data_engineering' ? 'Associated Pipeline Rules & SLAs' : docProfileKey === 'data_modelling' ? 'Associated Data Architecture & Entity Rules' : 'Associated Validation Rules'}</span>
-                  <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Verification assertions and quality dimension thresholds</div>
-                </div>
-              </div>
-              <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-                ${this.isAddonActive(doc, 'catalog_picker') ? `
-                  <div style="display: inline-flex; align-items: center; gap: 4px;">
-                    <button class="btn btn-outline btn-sm" id="btn-doc-pick-rule-catalog">🛡️ Add from Rule Catalog</button>
-                    <button type="button" class="btn-remove-addon-card" data-tab="tab-rules" data-addon-id="catalog_picker" title="Remove Rule Catalog Browser" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:12px; padding:0 2px;">&times;</button>
-                  </div>
-                ` : ''}
-                ${this.isAddonActive(doc, 'custom_rule_builder') ? `
-                  <div style="display: inline-flex; align-items: center; gap: 4px;">
-                    <button class="btn btn-primary btn-sm" id="btn-doc-add-custom-rule">➕ Add Custom Rule</button>
-                    <button type="button" class="btn-remove-addon-card" data-tab="tab-rules" data-addon-id="custom_rule_builder" title="Remove Custom Rule Builder" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:12px; padding:0 2px;">&times;</button>
-                  </div>
-                ` : ''}
-                ${(!this.isAddonActive(doc, 'catalog_picker') && !this.isAddonActive(doc, 'custom_rule_builder')) ? `
-                  <button type="button" class="btn btn-outline btn-sm btn-addons-wheel-trigger" data-tab="tab-rules">
-                    <span class="wheel-icon-spin">🎡</span> Add Rule Tools
-                  </button>
-                ` : ''}
-              </div>
-            </div>
-            <div class="card-body" style="padding: 0;">
-              <div class="table-responsive">
-                <table class="table-custom" id="table-doc-rules">
-                  <thead>
-                    <tr>
-                      <th>Rule ID</th>
-                      <th>Rule Name</th>
-                      <th>Dimension</th>
-                      <th>Severity</th>
-                      <th>Expected Result</th>
-                      <th>Threshold</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody id="tbody-doc-rules">
-                    ${(doc.rules || []).length === 0 ? '<tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 24px;">No validation rules attached yet. Use the catalog or custom builder above to add verification rules.</td></tr>' : (doc.rules || []).map((r, idx) => `
-                      <tr>
-                        <td><strong>${this.escapeHtml(r.id)}</strong></td>
-                        <td>${this.escapeHtml(r.name)}</td>
-                        <td><span class="badge badge-info">${this.escapeHtml(r.dimension)}</span></td>
-                        <td>${this.getSeverityBadge(r.severity)}</td>
-                        <td>${this.escapeHtml(r.expectedResult || '')}</td>
-                        <td>${this.escapeHtml(r.threshold || '0')}</td>
-                        <td>
-                          <button class="btn btn-outline btn-sm btn-doc-delete-rule" data-idx="${idx}">Remove</button>
-                        </td>
-                      </tr>
-                    `).join('')}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-          ${this.renderStepperPaneFooterHtml('tab-rules', docProfileKey)}
-        </div>
-
-        <!-- TAB 4: SQL QUERY & WORKBENCH -->
+        <!-- TAB 3: SQL QUERY & WORKBENCH -->
         <div class="tab-pane ${activeTab === 'tab-sql' ? 'active' : ''}" id="tab-sql">
-          ${this.renderTabAddonsBarHtml('tab-sql', docProfileKey === 'data_analysis' ? '4. Analytical Queries' : docProfileKey === 'data_engineering' ? '4. Transformation SQL' : docProfileKey === 'data_modelling' ? '4. DDL & Schema Queries' : '4. SQL Query & Workbench', doc)}
+          ${this.renderTabAddonsBarHtml('tab-sql', docProfileKey === 'data_analysis' ? '3. Analytical Queries' : docProfileKey === 'data_engineering' ? '3. Transformation SQL' : docProfileKey === 'data_modelling' ? '3. DDL & Schema Queries' : '3. SQL Query & Workbench', doc)}
           
           <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px; flex-wrap: wrap; gap: 10px;">
             <div style="display: flex; align-items: center; gap: 10px;">
@@ -4526,13 +5002,10 @@
               <span class="badge badge-info" id="badge-sql-query-count">${(doc.sqlQueries || []).length} ${(doc.sqlQueries || []).length === 1 ? 'Query' : 'Queries'}</span>
             </div>
             <div style="display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-              ${this.isAddonActive(doc, 'secondary_queries') ? `
-                <button class="btn btn-outline btn-sm" id="btn-copy-all-sql-queries" title="Copy all SQL queries combined into clipboard">📑 Copy All Queries</button>
-                <div style="display: inline-flex; align-items: center; gap: 4px;">
-                  <button class="btn btn-primary btn-sm" id="btn-add-new-sql-query" title="Add another SQL query to this document">➕ Add SQL Query</button>
-                  <button type="button" class="btn-remove-addon-card" data-tab="tab-sql" data-addon-id="secondary_queries" title="Disable Multi-Query support (keep Primary Query)" style="background:none; border:none; color:var(--text-muted); cursor:pointer; font-size:12px; padding:0 2px;">&times;</button>
-                </div>
-              ` : ''}
+              <button type="button" class="btn btn-outline btn-sm" id="btn-extract-sql-to-sources" title="Parse FROM/JOIN/INTO/CREATE TABLE and sync to Data Sources">⚡ Extract Tables → Sources</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-open-sql-diff" title="Compare SQL queries side-by-side">⚖️ Diff SQL</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-copy-all-sql-queries" title="Copy all SQL queries combined into clipboard">📑 Copy All</button>
+              <button type="button" class="btn btn-primary btn-sm" id="btn-add-new-sql-query" title="Add another SQL query to this document">➕ Add SQL Query</button>
             </div>
           </div>
 
@@ -4606,9 +5079,9 @@
           ${this.renderStepperPaneFooterHtml('tab-sql', docProfileKey)}
         </div>
 
-        <!-- TAB 5: SCREENSHOTS & EVIDENCE -->
+        <!-- TAB 4: SCREENSHOTS & EVIDENCE -->
         <div class="tab-pane ${activeTab === 'tab-screenshots' ? 'active' : ''}" id="tab-screenshots">
-          ${this.renderTabAddonsBarHtml('tab-screenshots', '5. Screenshots & Evidence', doc)}
+          ${this.renderTabAddonsBarHtml('tab-screenshots', '4. Screenshots & Evidence', doc)}
           
           <div class="card">
             <div class="card-header" style="justify-content: space-between; align-items: center; background: var(--surface-alt); padding: 12px 20px; flex-wrap: wrap; gap: 8px;">
@@ -4651,112 +5124,9 @@
           ${this.renderStepperPaneFooterHtml('tab-screenshots', docProfileKey)}
         </div>
 
-        <!-- TAB 6: EXECUTIONS & RESULTS -->
-        <div class="tab-pane ${activeTab === 'tab-executions' ? 'active' : ''}" id="tab-executions">
-          ${this.renderTabAddonsBarHtml('tab-executions', docProfileKey === 'data_analysis' ? '6. Query Runs & Metric Results' : docProfileKey === 'data_engineering' ? '6. Pipeline Runs & Performance' : docProfileKey === 'data_modelling' ? '6. Schema Validations & Runs' : '6. Executions & Results', doc)}
-          
-          <div class="card" id="card-tab-executions">
-            <div class="card-header" style="justify-content: space-between; align-items: center; background: var(--surface-alt); padding: 12px 20px;">
-              <span class="card-title">${docProfileKey === 'data_analysis' ? 'Query Executions & Metric History' : docProfileKey === 'data_engineering' ? 'Pipeline Runs & Execution History' : docProfileKey === 'data_modelling' ? 'Schema Validations & DDL Execution History' : 'Test Execution History'}</span>
-              <div style="display: flex; gap: 8px; align-items: center;">
-                <button class="btn btn-primary btn-sm" id="btn-add-doc-execution">➕ Log Execution Record</button>
-              </div>
-            </div>
-            <div class="card-body" style="padding: 0;">
-              <div class="table-responsive">
-                <table class="table-custom">
-                  <thead>
-                    <tr>
-                      <th>Timestamp</th>
-                      <th>Env</th>
-                      <th>Status</th>
-                      <th>Total Records</th>
-                      <th>Passed</th>
-                      <th>Failed</th>
-                      <th>Defect %</th>
-                      <th>Execution Evidence / Query</th>
-                    </tr>
-                  </thead>
-                  <tbody id="tbody-doc-executions">
-                    ${(doc.executions || []).length === 0 ? '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">No executions logged yet. Use the button above to log a new execution run.</td></tr>' : (doc.executions || []).map(e => `
-                      <tr>
-                        <td>${new Date(e.timestamp).toLocaleString()}</td>
-                        <td><span class="badge badge-info">${e.environment || 'PROD'}</span></td>
-                        <td>${this.getStatusBadge(e.status)}</td>
-                        <td>${(e.totalRecords || 0).toLocaleString()}</td>
-                        <td style="color: var(--status-passed); font-weight: 600;">${(e.passedRecords || 0).toLocaleString()}</td>
-                        <td style="color: ${e.failedRecords > 0 ? 'var(--status-failed)' : 'inherit'}; font-weight: 600;">${(e.failedRecords || 0).toLocaleString()}</td>
-                        <td>${e.failurePercentage ? e.failurePercentage + '%' : '0.0%'}</td>
-                        <td>${this.renderEvidenceCell(e.evidence)}</td>
-                      </tr>
-                    `).join('')}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-          ${this.renderStepperPaneFooterHtml('tab-executions', docProfileKey)}
-        </div>
-
-        <!-- TAB 7: REMEDIATION & ISSUES -->
-        <div class="tab-pane ${activeTab === 'tab-issues' ? 'active' : ''}" id="tab-issues">
-          ${this.renderTabAddonsBarHtml('tab-issues', docProfileKey === 'data_analysis' ? '7. Insights & Action Items' : docProfileKey === 'data_engineering' ? '7. Incidents & Runbooks' : docProfileKey === 'data_modelling' ? '7. Schema Drift & Issues' : '7. Remediation & Issues', doc)}
-          
-          <div class="card" id="card-tab-issues">
-            <div class="card-header" style="justify-content: space-between; align-items: center; background: var(--surface-alt); padding: 12px 20px;">
-              <span class="card-title">${docProfileKey === 'data_analysis' ? 'Analytical Insights, Action Items & Issue Triage' : docProfileKey === 'data_engineering' ? 'Pipeline Incidents & Operational Runbooks' : docProfileKey === 'data_modelling' ? 'Schema Drift, Structural Gaps & Model Issues' : 'Linked Data Quality Issues & Corrective Actions'}</span>
-              <div style="display: flex; gap: 8px; align-items: center;">
-                <button class="btn btn-primary btn-sm" id="btn-add-doc-issue">➕ Log Issue / Action</button>
-              </div>
-            </div>
-            <div class="card-body" style="padding: 0;">
-              <div class="table-responsive">
-                <table class="table-custom">
-                  <thead>
-                    <tr>
-                      <th>Issue ID</th>
-                      <th>Title</th>
-                      <th>Severity</th>
-                      <th>Status</th>
-                      <th>Owner</th>
-                      <th>Deadline</th>
-                      <th>Root Cause</th>
-                      <th style="text-align: right; width: 140px;">Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody id="tbody-doc-issues">
-                    ${(doc.issues || []).length === 0 ? '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">No linked issues found. Use the button above to log a new defect, incident or CAPA action.</td></tr>' : (doc.issues || []).map(iss => `
-                      <tr>
-                        <td><strong>${iss.id}</strong></td>
-                        <td>${this.escapeHtml(iss.title)}</td>
-                        <td>${this.getSeverityBadge(iss.severity)}</td>
-                        <td>${this.getStatusBadge(iss.status)}</td>
-                        <td>${this.escapeHtml(iss.owner || 'Unassigned')}</td>
-                        <td>${iss.deadline || 'N/A'}</td>
-                        <td>${this.escapeHtml(iss.rootCause || 'N/A')}</td>
-                        <td style="text-align: right; white-space: nowrap;">
-                          <div style="display: flex; gap: 6px; justify-content: flex-end;">
-                            <button type="button" class="btn btn-outline btn-sm btn-edit-doc-issue" onclick="window.DQD_App.showEditIssueModalById('${this.escapeHtml(iss.id)}'); event.stopPropagation();" data-id="${this.escapeHtml(iss.id)}" title="Edit Issue">
-                              <span>✏️</span> Edit
-                            </button>
-                            <button type="button" class="btn btn-outline btn-sm btn-delete-doc-issue" onclick="window.DQD_App.deleteIssue('${this.escapeHtml(iss.id)}'); event.stopPropagation();" data-id="${this.escapeHtml(iss.id)}" style="color: #ef4444; border-color: rgba(239, 68, 68, 0.4);" title="Delete Issue">
-                              <span>🗑️</span> Delete
-                            </button>
-                          </div>
-                        </td>
-                      </tr>
-                    `).join('')}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          </div>
-          ${this.renderStepperPaneFooterHtml('tab-issues', docProfileKey)}
-        </div>
-
-        <!-- TAB 8: GOVERNANCE & APPROVALS -->
+        <!-- TAB 5: GOVERNANCE & APPROVALS -->
         <div class="tab-pane ${activeTab === 'tab-governance' ? 'active' : ''}" id="tab-governance">
-          ${this.renderTabAddonsBarHtml('tab-governance', '8. Versions & Approvals', doc)}
+          ${this.renderTabAddonsBarHtml('tab-governance', '5. Versions & Approvals', doc)}
           
           <div class="grid-cols-2">
             ${this.isAddonActive(doc, 'version_snapshotting') ? `
@@ -4991,6 +5361,7 @@
           ${this.renderStepperPaneFooterHtml('tab-notes', docProfileKey)}
         </div>
       </main>
+      <aside class="studio-split-preview-pane" id="studio-split-preview-pane" aria-label="Live Document Preview"></aside>
     </div>
   `;
 
@@ -5054,10 +5425,30 @@
         });
       });
 
-      // Live updates to stepper completion state on form inputs
+      // Live updates to stepper completion state & split preview on form inputs
       container.addEventListener('change', () => {
         this.syncDocFromForm();
         this.updateStepperRailState();
+        this.scheduleLiveSplitPreviewRefresh?.();
+      });
+      container.addEventListener('input', () => {
+        this.scheduleLiveSplitPreviewRefresh?.();
+      });
+
+      // Pro Studio Features hooks (#1, #2, #3, #5, #6, #8, #9)
+      this.refreshLineageGraphCard?.(container);
+      if (this._editorSplitPreview) this.refreshLiveSplitPreview?.();
+      document.getElementById('btn-pull-tables-from-sql')?.addEventListener('click', () => {
+        this.syncSqlTablesToDataSources?.(this.currentDoc);
+      });
+      document.getElementById('btn-src-table-impact')?.addEventListener('click', () => {
+        this.openTableImpactModal?.('');
+      });
+      document.getElementById('btn-extract-sql-to-sources')?.addEventListener('click', () => {
+        this.syncSqlTablesToDataSources?.(this.currentDoc);
+      });
+      document.getElementById('btn-open-sql-diff')?.addEventListener('click', () => {
+        this.openSqlDiffModal?.(0);
       });
 
       // SQL Queries Management
@@ -5069,89 +5460,10 @@
       // Data Source Tables Auto-Detection (Catalog.Schema.Table)
       this.bindDataSourceTableParser(container);
 
-      // Add Mapping Row
-      document.getElementById('btn-add-mapping-row')?.addEventListener('click', () => {
-        const tbody = document.getElementById('tbody-source-mappings');
-        const tr = document.createElement('tr');
-        tr.innerHTML = `
-          <td><input type="text" class="form-control form-control-sm map-src-col" placeholder="SRC_COL"></td>
-          <td><input type="text" class="form-control form-control-sm map-tgt-col" placeholder="TGT_COL"></td>
-          <td><input type="text" class="form-control form-control-sm map-data-type" list="dl-data-types" placeholder="VARCHAR(50)"></td>
-          <td><input type="text" class="form-control form-control-sm map-rule" list="dl-transform-rules" placeholder="TRIM(SRC_COL)"></td>
-          <td>
-            <select class="form-control form-control-sm map-nullable">
-              <option value="NO">NO</option>
-              <option value="YES">YES</option>
-            </select>
-          </td>
-          <td><input type="text" class="form-control form-control-sm map-desc" placeholder="Column description"></td>
-          <td><button class="btn btn-outline btn-sm btn-delete-mapping-row" style="color: red;">&times;</button></td>
-        `;
-        tbody.appendChild(tr);
-        tr.querySelector('.btn-delete-mapping-row').addEventListener('click', () => {
-          tr.remove();
-          this.updateMappingsCountBadge();
-        });
-        this.updateMappingsCountBadge();
-      });
-
-      // Wire Quick Types bar
-      let lastFocusedDataTypeInput = null;
-      container.querySelectorAll('.map-data-type').forEach(inp => {
-        inp.onfocus = () => { lastFocusedDataTypeInput = inp; };
-      });
-
-      container.querySelectorAll('.btn-type-pill').forEach(pill => {
-        pill.onclick = () => {
-          const selectedType = pill.dataset.type;
-          if (lastFocusedDataTypeInput && document.body.contains(lastFocusedDataTypeInput)) {
-            lastFocusedDataTypeInput.value = selectedType;
-            this.showToast(`Set column type to ${selectedType}`, 'info');
-          } else {
-            // Append a new row with this type
-            const btnAddRow = document.getElementById('btn-add-mapping-row');
-            if (btnAddRow) {
-              btnAddRow.click();
-              const rows = container.querySelectorAll('#tbody-source-mappings tr');
-              const lastRow = rows[rows.length - 1];
-              if (lastRow) {
-                const dtInp = lastRow.querySelector('.map-data-type');
-                if (dtInp) dtInp.value = selectedType;
-                const tgtInp = lastRow.querySelector('.map-tgt-col');
-                if (tgtInp) tgtInp.focus();
-                this.showToast(`Added column with type ${selectedType}`, 'info');
-              }
-            }
-          }
-        };
-      });
-
-      // Delete existing mapping rows
-      container.querySelectorAll('.btn-delete-mapping-row').forEach(b => {
-        b.addEventListener('click', (e) => {
-          e.target.closest('tr').remove();
-          this.updateMappingsCountBadge();
-        });
-      });
-
-      // Mapping Import / Structure / Export buttons
-      document.getElementById('btn-show-mapping-structure')?.addEventListener('click', () => this.showMappingStructureModal());
-      document.getElementById('link-show-structure-inline')?.addEventListener('click', () => this.showMappingStructureModal());
-      document.getElementById('btn-import-mappings')?.addEventListener('click', () => this.showImportMappingsModal());
-      document.getElementById('btn-export-mappings-xlsx')?.addEventListener('click', () => this.exportMappingsToExcel());
-
-      // Rule picking from catalog & custom rules
-      document.getElementById('btn-doc-pick-rule-catalog')?.addEventListener('click', () => {
-        this.syncDocFromForm();
-        this.showRulePickerModal();
-      });
-      document.getElementById('btn-doc-add-custom-rule')?.addEventListener('click', () => {
-        this.syncDocFromForm();
-        this.showAddCustomRuleModal();
-      });
-
-      // Bind delete rule buttons without destroying editor DOM
-      this.bindEditorRulesDeleteButtons();
+      // Unified Modular Studio (Blocks bar, presets, PDF import & embedded Breakdown workspace)
+      if (typeof this.bindUnifiedBreakdownTabEvents === 'function') {
+        this.bindUnifiedBreakdownTabEvents(container);
+      }
 
       // Action bar dropdowns
       container.querySelectorAll('.editor-dropdown').forEach(dd => {
@@ -5179,6 +5491,31 @@
           await this.deleteDocument(docId);
         }
       });
+      document.getElementById('editor-btn-pin-doc')?.addEventListener('click', async (e) => {
+        if (!this.currentDoc) return;
+        const isPinned = await this.toggleDocumentPin?.(this.currentDoc.id);
+        e.currentTarget.textContent = isPinned ? '★' : '☆';
+        e.currentTarget.classList.toggle('active', Boolean(isPinned));
+      });
+      document.getElementById('editor-btn-present-mode')?.addEventListener('click', () => {
+        this.syncDocFromForm();
+        this.openPresentationMode?.(this.currentDoc);
+      });
+      document.getElementById('editor-btn-pdf-theme')?.addEventListener('click', () => {
+        this.openPdfThemeStudioModal?.();
+      });
+      document.getElementById('editor-btn-save-as-template')?.addEventListener('click', () => {
+        this.syncDocFromForm();
+        this.openSaveAsTemplateModal?.(this.currentDoc);
+      });
+      document.getElementById('editor-btn-export-pack')?.addEventListener('click', () => {
+        this.syncDocFromForm();
+        this.openSmartExportPackModal?.(this.currentDoc);
+      });
+      document.getElementById('editor-btn-split-preview')?.addEventListener('click', () => {
+        this.syncDocFromForm();
+        this.toggleEditorSplitPreview?.();
+      });
       document.getElementById('editor-btn-share-markdown')?.addEventListener('click', () => {
         this.syncDocFromForm();
         this.showShareMarkdownModal(this.currentDoc);
@@ -5190,6 +5527,17 @@
       document.getElementById('editor-btn-snapshot').addEventListener('click', () => this.promptCreateVersionSnapshot());
       (document.getElementById('editor-btn-dldoc-only') || document.getElementById('editor-btn-export-dldoc') || document.getElementById('editor-btn-export-dqdoc'))?.addEventListener('click', () => {
         this.generateDldocOnly(this.currentDoc);
+      });
+
+      document.getElementById('editor-btn-preview-pdf')?.addEventListener('click', () => {
+        this.syncDocFromForm();
+        if (typeof this.previewDocumentPdf === 'function') this.previewDocumentPdf(this.currentDoc);
+        else this.generatePdfReport(this.currentDoc);
+      });
+
+      document.getElementById('editor-btn-compare-doc')?.addEventListener('click', () => {
+        this.syncDocFromForm();
+        if (typeof this.openDocumentCompareModal === 'function') this.openDocumentCompareModal(this.currentDoc);
       });
 
       document.getElementById('editor-btn-pdf-only')?.addEventListener('click', () => {
@@ -5563,12 +5911,6 @@
         };
       }
 
-      // Quick Paste Columns button
-      document.getElementById('btn-quick-paste-columns')?.addEventListener('click', () => {
-        this.syncDocFromForm();
-        this.showQuickPasteColumnsModal();
-      });
-
       // Screenshots events
       this.bindScreenshotEvents();
 
@@ -5609,38 +5951,6 @@
         this.syncDocFromForm();
         this.showApprovalModal();
       });
-      document.getElementById('btn-add-doc-execution')?.addEventListener('click', () => {
-        this.syncDocFromForm();
-        this.showLogExecutionModal();
-      });
-      document.getElementById('btn-add-doc-issue')?.addEventListener('click', () => {
-        this.syncDocFromForm();
-        this.showAddIssueModal();
-      });
-
-      // Delegated events for issues inside editor tab-issues
-      const editorIssuesTab = document.getElementById('tab-issues');
-      if (editorIssuesTab) {
-        editorIssuesTab.addEventListener('click', (e) => {
-          const editBtn = e.target.closest('.btn-edit-doc-issue');
-          if (editBtn) {
-            e.preventDefault();
-            e.stopPropagation();
-            const issueId = editBtn.dataset.id;
-            this.showEditIssueModalById(issueId);
-            return;
-          }
-
-          const delBtn = e.target.closest('.btn-delete-doc-issue');
-          if (delBtn) {
-            e.preventDefault();
-            e.stopPropagation();
-            const issueId = delBtn.dataset.id;
-            this.deleteIssue(issueId);
-            return;
-          }
-        });
-      }
 
       // Addons Wheel trigger buttons (header bar in each tab & empty state cards)
       container.querySelectorAll('.btn-addons-wheel-trigger').forEach(btn => {
@@ -5774,6 +6084,13 @@
       if (document.getElementById('doc-input-status')) doc.status = document.getElementById('doc-input-status').value;
       if (document.getElementById('doc-input-priority')) doc.priority = document.getElementById('doc-input-priority').value;
       if (document.getElementById('doc-input-frequency')) doc.executionFrequency = document.getElementById('doc-input-frequency').value;
+      if (document.getElementById('doc-input-project')) doc.projectId = document.getElementById('doc-input-project').value;
+      if (document.getElementById('doc-input-tags')) {
+        const rawTags = document.getElementById('doc-input-tags').value;
+        doc.tags = typeof this.normalizeDocTags === 'function'
+          ? this.normalizeDocTags(rawTags)
+          : rawTags.split(/[,;]+/).map(t => t.trim().toLowerCase()).filter(Boolean);
+      }
       if (document.getElementById('doc-input-summary')) doc.executiveSummary = document.getElementById('doc-input-summary').value;
       if (document.getElementById('doc-input-objective')) doc.businessObjective = document.getElementById('doc-input-objective').value;
 
@@ -5796,49 +6113,60 @@
       }
 
       doc.dataSource = doc.dataSource || {};
-      if (document.getElementById('doc-input-src-system')) doc.dataSource.system = document.getElementById('doc-input-src-system').value;
-      if (document.getElementById('doc-input-src-catalog')) doc.dataSource.catalog = document.getElementById('doc-input-src-catalog').value;
-      if (document.getElementById('doc-input-src-schema')) doc.dataSource.schema = document.getElementById('doc-input-src-schema').value;
-      if (document.getElementById('doc-input-src-tables')) {
-        const tablesInput = document.getElementById('doc-input-src-tables');
-        const parsed = this.parseDottedTableName(tablesInput.value);
-        if (parsed) {
-          if (parsed.catalog) {
-            doc.dataSource.catalog = parsed.catalog;
-            const catInp = document.getElementById('doc-input-src-catalog');
-            if (catInp) catInp.value = parsed.catalog;
+      const listEl = document.getElementById('src-table-paths-list');
+      if (listEl) {
+        const entryRows = listEl.querySelectorAll('.src-table-entry-row');
+        const nextEntries = [];
+        entryRows.forEach((row, idx) => {
+          const catInp = row.querySelector('.src-tbl-catalog');
+          const schInp = row.querySelector('.src-tbl-schema');
+          const tblInp = row.querySelector('.src-tbl-name');
+          let catalog = (catInp?.value || '').trim();
+          let schema = (schInp?.value || '').trim();
+          let table = (tblInp?.value || '').trim();
+          if (table.includes('.')) {
+            const parsed = this.parseFullTablePath(table);
+            if (parsed) {
+              if (parsed.catalog) catalog = parsed.catalog;
+              if (parsed.schema) schema = parsed.schema;
+              table = parsed.table;
+              if (catInp) catInp.value = catalog;
+              if (schInp) schInp.value = schema;
+              if (tblInp) tblInp.value = table;
+            }
           }
-          if (parsed.schema) {
-            doc.dataSource.schema = parsed.schema;
-            const schInp = document.getElementById('doc-input-src-schema');
-            if (schInp) schInp.value = parsed.schema;
+          if (catalog || schema || table) {
+            nextEntries.push({
+              id: row.dataset.entryId || `tbl-${Date.now()}-${idx}`,
+              catalog,
+              schema,
+              table
+            });
           }
-          if (parsed.cleanTables) {
-            tablesInput.value = parsed.cleanTables;
-            doc.dataSource.tables = parsed.cleanTables.split(',').map(s => s.trim()).filter(Boolean);
-          }
-        } else {
-          const tablesRaw = tablesInput.value;
-          doc.dataSource.tables = tablesRaw.split(',').map(s => s.trim()).filter(Boolean);
-        }
-      }
-      if (document.getElementById('doc-input-src-dependencies')) doc.dataSource.dependencies = document.getElementById('doc-input-src-dependencies').value;
-
-      // Mappings
-      const mappingRows = document.querySelectorAll('#tbody-source-mappings tr');
-      if (mappingRows && mappingRows.length > 0) {
-        doc.dataSource.mappings = [];
-        mappingRows.forEach(row => {
-          doc.dataSource.mappings.push({
-            sourceCol: row.querySelector('.map-src-col')?.value || '',
-            targetCol: row.querySelector('.map-tgt-col')?.value || '',
-            dataType: row.querySelector('.map-data-type')?.value || '',
-            rule: row.querySelector('.map-rule')?.value || '',
-            nullable: row.querySelector('.map-nullable')?.value || 'NO',
-            description: row.querySelector('.map-desc')?.value || ''
-          });
         });
+        doc.dataSource.tableEntries = nextEntries;
       }
+
+      const tablesInput = document.getElementById('doc-input-src-tables');
+      if (tablesInput && tablesInput.value.trim()) {
+        const tokens = tablesInput.value.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+        if (!Array.isArray(doc.dataSource.tableEntries)) doc.dataSource.tableEntries = [];
+        tokens.forEach((tok, idx) => {
+          const parsed = this.parseFullTablePath(tok);
+          if (parsed) {
+            doc.dataSource.tableEntries.push({
+              id: `tbl-${Date.now()}-${doc.dataSource.tableEntries.length + idx}`,
+              catalog: parsed.catalog,
+              schema: parsed.schema,
+              table: parsed.table
+            });
+          }
+        });
+        tablesInput.value = '';
+      }
+
+      this.syncLegacyDataSourceFields(doc);
+      if (document.getElementById('doc-input-src-dependencies')) doc.dataSource.dependencies = document.getElementById('doc-input-src-dependencies').value;
 
       // SQL Queries (Multiple Queries Supported)
       const oldQuery = doc.sqlQuery;
@@ -5870,7 +6198,7 @@
       if (document.getElementById('doc-input-remediation')) doc.remediation = document.getElementById('doc-input-remediation').value;
       const notesEl = document.getElementById('doc-notes-editor');
       if (notesEl) {
-        doc.notes = notesEl.innerHTML;
+        doc.notes = typeof this.sanitizeRichHtml === 'function' ? this.sanitizeRichHtml(notesEl.innerHTML) : notesEl.innerHTML;
       }
 
       // Auto-reapproval check: If document was Approved and user altered SQL query, revert to Draft
@@ -5881,6 +6209,7 @@
       }
 
       doc.updatedAt = new Date().toISOString();
+      if (typeof this.syncUnifiedBreakdownIntoDoc === 'function') this.syncUnifiedBreakdownIntoDoc(doc);
     },
 
     async saveCurrentDocument() {
@@ -5952,6 +6281,8 @@
       // Learn new unique values into Smart Autocomplete
       this.learnUniqueValuesFromDoc(doc);
 
+      if (typeof this.syncBreakdownsMirrorFromDocuments === 'function') this.syncBreakdownsMirrorFromDocuments();
+      if (typeof this.clearWorkspaceDirty === 'function') this.clearWorkspaceDirty('doc');
       this.showToast('Document saved successfully!', 'success');
     },
 
@@ -5973,18 +6304,9 @@
       if (doc.userphone || (doc.userInfo && doc.userInfo.userphone)) active.push('author_contact');
 
       // Tab 2
-      if (doc.dataSource?.catalog || doc.dataSource?.schema) active.push('catalog_schema');
       if (doc.dataSource?.dependencies) active.push('pipeline_dependencies');
-      if (doc.dataSource?.mappings && doc.dataSource.mappings.some(m => m.rule || m.nullable === 'YES')) active.push('transform_rules');
-      if (doc.dataSource?.mappings && doc.dataSource.mappings.some(m => m.description)) active.push('column_descriptions');
-      active.push('quick_types');
-      active.push('bulk_import');
 
-      // Tab 3
-      active.push('catalog_picker');
-      active.push('custom_rule_builder');
-
-      // Tab 4
+      // Tab 3 (SQL)
       if (doc.sqlQueries && doc.sqlQueries.length > 1) active.push('secondary_queries');
       if (doc.actualResult) active.push('actual_result');
       if (doc.sqlNotes) active.push('sql_notes');
@@ -6088,15 +6410,6 @@
         ],
         'tab-sources': [
           {
-            id: 'catalog_schema',
-            title: 'Database / Catalog & Schema Scope',
-            shortTitle: 'Catalog & Schema',
-            icon: '🏢',
-            category: 'Storage Location',
-            badge: 'Schema Scope',
-            desc: 'Specific database catalog (e.g. EDW_PROD) and schema isolation parameters'
-          },
-          {
             id: 'pipeline_dependencies',
             title: 'Upstream Pipeline & Orchestration Dependencies',
             shortTitle: 'Pipeline Dependencies',
@@ -6104,62 +6417,6 @@
             category: 'DataOps & Lineage',
             badge: 'DAG & Lineage',
             desc: 'Airflow DAG, Kafka streaming topic, dbt pipeline, or CDC ingestion connector'
-          },
-          {
-            id: 'quick_types',
-            title: 'Quick Trino & SQL Data Types Injector Bar',
-            shortTitle: 'Quick Types Bar',
-            icon: '⚡',
-            category: 'Productivity Tools',
-            badge: 'One-Click Injector',
-            desc: 'One-click quick buttons to inject Trino data types (VARCHAR, BIGINT, TIMESTAMP, etc.)'
-          },
-          {
-            id: 'bulk_import',
-            title: 'Bulk Excel / JSON Import & Template Tools',
-            shortTitle: 'Bulk File Importer',
-            icon: '📥',
-            category: 'Import & Export',
-            badge: 'Excel / JSON',
-            desc: 'Bulk import column mappings via Excel (.xlsx/.csv) or JSON with sample templates'
-          },
-          {
-            id: 'transform_rules',
-            title: 'Transformation Logic & Nullability Constraints',
-            shortTitle: 'Transform Rules',
-            icon: '📋',
-            category: 'Transformation',
-            badge: 'ETL Expressions',
-            desc: 'Source-to-target SQL expression rules and strict NOT NULL column validation'
-          },
-          {
-            id: 'column_descriptions',
-            title: 'Data Dictionary Column Descriptions',
-            shortTitle: 'Descriptions',
-            icon: '📝',
-            category: 'Governance & Catalog',
-            badge: 'Data Dictionary',
-            desc: 'Business definitions and technical descriptions documented for every mapped column'
-          }
-        ],
-        'tab-rules': [
-          {
-            id: 'catalog_picker',
-            title: 'Enterprise Rule Catalog Browser',
-            shortTitle: 'Rule Catalog',
-            icon: '🛡️',
-            category: 'Rule Library',
-            badge: 'Predefined Assertions',
-            desc: 'Search, filter, and attach predefined verification rules from the enterprise catalog'
-          },
-          {
-            id: 'custom_rule_builder',
-            title: 'Custom Validation Rule Builder',
-            shortTitle: 'Custom Rule Builder',
-            icon: '➕',
-            category: 'Rule Engineering',
-            badge: 'Ad-Hoc Builder',
-            desc: 'Build custom validation rules specifying dimensions, severities, thresholds, and SQL'
           }
         ],
         'tab-sql': [
@@ -6220,8 +6477,6 @@
             desc: 'Attach technical captions and terminal output notes for each screenshot evidence'
           }
         ],
-        'tab-executions': [],
-        'tab-issues': [],
         'tab-notes': [],
         'tab-governance': [
           {
@@ -6368,14 +6623,11 @@
 
       const tabNames = {
         'tab-meta': '1. Overview & Metadata',
-        'tab-sources': '2. Data Sources & Mappings',
-        'tab-rules': '3. Validation Rules',
-        'tab-sql': '4. SQL Query & Workbench',
-        'tab-screenshots': '5. Screenshots & Evidence',
-        'tab-executions': '6. Executions & Results',
-        'tab-issues': '7. Remediation & Issues',
-        'tab-governance': '8. Versions & Approvals',
-        'tab-notes': '9. Notes'
+        'tab-sources': '2. Data Sources',
+        'tab-sql': '3. SQL Query & Workbench',
+        'tab-screenshots': '4. Screenshots & Evidence',
+        'tab-governance': '5. Versions & Approvals',
+        'tab-notes': '6. Notes'
       };
       const tabTitle = tabNames[tabKey] || 'Active Tab';
 
@@ -6786,15 +7038,8 @@
     },
 
     async syncSqlAssertionsToFile() {
-      try {
-        await fetch('save_assertions.php', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(this.sqlAssertions, null, 2)
-        });
-      } catch (err) {
-        // Fallback: persisted in IndexedDB and localStorage
-      }
+      // Offline zero-backend mode: SQL assertions are persisted in IndexedDB and localStorage.
+      return true;
     },
 
     updateEditorMappingsTable() {
@@ -7223,7 +7468,7 @@
           reader.onload = (evt) => {
             try {
               if (!window.XLSX) {
-                alert('SheetJS (xlsx) library not loaded');
+                this.showToast('SheetJS (xlsx) library not loaded', 'error');
                 return;
               }
               const data = new Uint8Array(evt.target.result);
@@ -7232,7 +7477,7 @@
               const rawRecords = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName]);
               this.handleParsedMappingRecords(rawRecords);
             } catch (err) {
-              alert('Error reading Excel file: ' + err.message);
+              this.showToast('Error reading Excel file: ' + err.message, 'error');
             }
           };
         } else if (isJson) {
@@ -7254,7 +7499,7 @@
               }
               this.handleParsedMappingRecords(rawRecords);
             } catch (err) {
-              alert('Invalid JSON file format: ' + err.message);
+              this.showToast('Invalid JSON file format: ' + err.message, 'error');
             }
           };
         } else {
@@ -7272,7 +7517,7 @@
                 this.handleParsedMappingRecords(rawRecords);
               }
             } catch (err) {
-              alert('Error parsing CSV file: ' + err.message);
+              this.showToast('Error parsing CSV file: ' + err.message, 'error');
             }
           };
         }
@@ -7466,16 +7711,11 @@
 
     renderEditorSqlQueriesCardsHtml() {
       const doc = this.currentDoc;
-      if (!doc.sqlQueries || !Array.isArray(doc.sqlQueries) || doc.sqlQueries.length === 0) {
-        doc.sqlQueries = [
-          {
-            id: 'Q-1',
-            title: 'Primary Validation Query',
-            dialect: doc.sqlDialect || 'Snowflake',
-            query: doc.sqlQuery || '',
-            notes: doc.sqlNotes || ''
-          }
-        ];
+      if (!doc || !Array.isArray(doc.sqlQueries)) {
+        if (doc) doc.sqlQueries = [];
+      }
+      if (!doc || doc.sqlQueries.length === 0) {
+        return `<div class="brk-empty-optional" style="text-align:center; padding:24px;">No SQL queries added yet. Click <strong>"➕ Add SQL Query"</strong> to add one.</div>`;
       }
 
       return doc.sqlQueries.map((q, idx) => `
@@ -7487,6 +7727,8 @@
               <select class="form-control form-control-sm sql-q-dialect" style="width: 140px;" title="Select SQL dialect">
                 <option value="Snowflake" ${q.dialect === 'Snowflake' ? 'selected' : ''}>Snowflake</option>
                 <option value="Trino" ${q.dialect === 'Trino' ? 'selected' : ''}>Trino</option>
+                <option value="BigQuery" ${q.dialect === 'BigQuery' ? 'selected' : ''}>BigQuery</option>
+                <option value="Databricks" ${q.dialect === 'Databricks' ? 'selected' : ''}>Databricks</option>
                 <option value="PostgreSQL" ${q.dialect === 'PostgreSQL' ? 'selected' : ''}>PostgreSQL</option>
                 <option value="MySQL" ${q.dialect === 'MySQL' ? 'selected' : ''}>MySQL</option>
                 <option value="SQL Server" ${q.dialect === 'SQL Server' ? 'selected' : ''}>SQL Server</option>
@@ -7494,7 +7736,9 @@
               </select>
             </div>
             <div style="display: flex; gap: 6px; align-items: center; flex-wrap: wrap;">
-              <button class="btn btn-outline btn-sm btn-format-query-sql" data-idx="${idx}" title="Beautify & capitalize Trino SQL keywords">🎨 Format</button>
+              <button class="btn btn-outline btn-sm btn-format-query-sql" data-idx="${idx}" title="Beautify & capitalize SQL keywords">🎨 Format</button>
+              <button class="btn btn-outline btn-sm btn-lint-query-sql" data-idx="${idx}" title="Run dialect-aware SQL linter">🔎 Lint</button>
+              <button class="btn btn-outline btn-sm btn-diff-query-sql" data-idx="${idx}" title="Compare this query side-by-side">⚖️ Diff</button>
               <button class="btn btn-outline btn-sm btn-toggle-syntax-preview" data-idx="${idx}" title="Toggle syntax-highlighted preview">👁️ Syntax</button>
               <button class="btn btn-outline btn-sm btn-copy-query-sql" data-idx="${idx}" title="Copy this SQL query">📋 Copy</button>
               <button class="btn btn-outline btn-sm btn-find-query-sql" data-idx="${idx}" title="Search in this SQL query">🔍 Find</button>
@@ -7519,6 +7763,8 @@
               </div>
               <div class="sql-syntax-preview sql-syntax-preview-card" data-idx="${idx}"></div>
             </div>
+            <div class="sql-extracted-bar" data-idx="${idx}" style="display: none;"></div>
+            <div class="sql-lint-results" data-idx="${idx}" style="display: none;"></div>
             <div style="padding: 10px 16px; background: var(--surface-color); border-top: 1px solid var(--surface-border);">
               <div class="form-group" style="margin-bottom: 0;">
                 <label class="form-label" style="font-size: 11px;">Query Notes & Execution Purpose</label>
@@ -7564,6 +7810,7 @@
             for (let i = 1; i <= lines; i++) numStr += i + '\n';
             lineNumbers.textContent = numStr;
             stats.textContent = lines + ' line' + (lines > 1 ? 's' : '');
+            this.renderSqlCardExtractedPreview?.(card, textarea.value);
           };
           textarea.addEventListener('input', updateLines);
           updateLines();
@@ -7595,7 +7842,9 @@
           const card = container.querySelector(`.sql-query-card[data-idx="${idx}"]`);
           const textarea = card?.querySelector('.sql-q-textarea');
           if (textarea) {
-            textarea.value = this.beautifyTrinoSql(textarea.value);
+            textarea.value = typeof this.formatSqlAdvanced === 'function'
+              ? this.formatSqlAdvanced(textarea.value)
+              : this.beautifyTrinoSql(textarea.value);
             textarea.dispatchEvent(new Event('input'));
             const preview = card?.querySelector('.sql-syntax-preview');
             if (preview && preview.classList.contains('active')) {
@@ -7603,6 +7852,29 @@
             }
             this.showToast(`Query #${idx + 1} formatted & capitalized`, 'success');
           }
+        };
+      });
+
+      // Dialect Linter (#3)
+      container.querySelectorAll('.btn-lint-query-sql').forEach(b => {
+        b.onclick = (e) => {
+          const idx = parseInt(e.currentTarget.dataset.idx, 10);
+          const card = container.querySelector(`.sql-query-card[data-idx="${idx}"]`);
+          const textarea = card?.querySelector('.sql-q-textarea');
+          const dialect = card?.querySelector('.sql-q-dialect')?.value || 'Trino';
+          const out = card?.querySelector('.sql-lint-results');
+          if (!textarea || !out || typeof this.lintSqlQuery !== 'function') return;
+          const issues = this.lintSqlQuery(textarea.value, dialect);
+          out.innerHTML = this.renderSqlLintResultsHtml(issues);
+          out.style.display = 'flex';
+        };
+      });
+
+      // Diff SQL (#3)
+      container.querySelectorAll('.btn-diff-query-sql').forEach(b => {
+        b.onclick = (e) => {
+          const idx = parseInt(e.currentTarget.dataset.idx, 10);
+          this.openSqlDiffModal?.(idx);
         };
       });
 
@@ -7630,12 +7902,12 @@
 
       // Find in query
       container.querySelectorAll('.btn-find-query-sql').forEach(b => {
-        b.onclick = (e) => {
+        b.onclick = async (e) => {
           const idx = parseInt(e.currentTarget.dataset.idx, 10);
           const card = container.querySelector(`.sql-query-card[data-idx="${idx}"]`);
           const textarea = card?.querySelector('.sql-q-textarea');
           if (!textarea) return;
-          const query = prompt('Search term in SQL query:');
+          const query = await this.showPromptModal('Search term in SQL query:', '', 'Find in SQL', 'Enter keyword...');
           if (query) {
             const pos = textarea.value.toLowerCase().indexOf(query.toLowerCase());
             if (pos >= 0) {
@@ -7727,7 +7999,8 @@ ${q.query || '-- No SQL specified'}
         editor.setAttribute('data-empty', charCount === 0 ? 'true' : 'false');
       };
 
-      editor.innerHTML = (this.currentDoc && typeof this.currentDoc.notes === 'string') ? this.currentDoc.notes : '';
+      const rawNotes = (this.currentDoc && typeof this.currentDoc.notes === 'string') ? this.currentDoc.notes : '';
+      editor.innerHTML = typeof this.sanitizeRichHtml === 'function' ? this.sanitizeRichHtml(rawNotes) : rawNotes;
       updateStats();
 
       // Listen for typing and input
@@ -7842,13 +8115,13 @@ ${q.query || '-- No SQL specified'}
       });
 
       // Insert Link Button
-      document.getElementById('btn-notes-insert-link')?.addEventListener('click', (e) => {
+      document.getElementById('btn-notes-insert-link')?.addEventListener('click', async (e) => {
         e.preventDefault();
-        const url = prompt('Enter link URL (e.g. https://wiki.enterprise.com/runbook or relative link):');
+        const url = await this.showPromptModal('Enter link URL (e.g. https://wiki.enterprise.com/runbook):', '', 'Insert Link', 'https://...');
         if (url && url.trim()) {
           const sel = window.getSelection();
           const selectedText = sel ? sel.toString() : '';
-          const label = selectedText || prompt('Enter link text:', url) || url;
+          const label = selectedText || (await this.showPromptModal('Enter link text:', url.trim(), 'Link Label')) || url.trim();
           insertHtmlAtCursor(`<a href="${this.escapeHtml(url.trim())}" target="_blank" rel="noopener noreferrer">${this.escapeHtml(label)}</a> `);
         }
       });
@@ -7898,8 +8171,8 @@ ${q.query || '-- No SQL specified'}
       });
 
       // Clear Notes Button
-      document.getElementById('btn-notes-clear-all')?.addEventListener('click', () => {
-        if (confirm('Are you sure you want to clear all documentation notes?')) {
+      document.getElementById('btn-notes-clear-all')?.addEventListener('click', async () => {
+        if (await this.showConfirmModal('Are you sure you want to clear all documentation notes?', 'Clear Notes', 'Clear All', true)) {
           editor.innerHTML = '';
           updateStats();
           if (this.currentDoc) {
@@ -7909,6 +8182,213 @@ ${q.query || '-- No SQL specified'}
           this.showToast('Notes cleared', 'info');
         }
       });
+    },
+
+    parseFullTablePath(rawInput) {
+      if (!rawInput || typeof rawInput !== 'string') return null;
+      const cleanTok = rawInput.replace(/[`"[\]]/g, '').trim();
+      if (!cleanTok) return null;
+      if (cleanTok.includes('.')) {
+        const parts = cleanTok.split('.').map(p => p.trim().replace(/[`"[\]]/g, '')).filter(Boolean);
+        if (parts.length >= 3) {
+          return { catalog: parts[0], schema: parts[1], table: parts.slice(2).join('.') };
+        }
+        if (parts.length === 2) {
+          return { catalog: '', schema: parts[0], table: parts[1] };
+        }
+        return parts.length === 1 ? { catalog: '', schema: '', table: parts[0] } : null;
+      }
+      return { catalog: '', schema: '', table: cleanTok };
+    },
+
+    formatFullTablePath(entry) {
+      if (!entry) return '';
+      return [entry.catalog, entry.schema, entry.table]
+        .map(v => String(v || '').trim())
+        .filter(Boolean)
+        .join('.');
+    },
+
+    normalizeDocTableEntries(doc) {
+      if (!doc || typeof doc !== 'object') return [];
+      doc.dataSource = doc.dataSource || {};
+      if (Array.isArray(doc.dataSource.tableEntries)) {
+        return doc.dataSource.tableEntries;
+      }
+      const entries = [];
+      const legacyCat = String(doc.dataSource.catalog || '').trim();
+      const legacySch = String(doc.dataSource.schema || '').trim();
+      const legacyTables = Array.isArray(doc.dataSource.tables) ? doc.dataSource.tables : [];
+      legacyTables.forEach((raw, idx) => {
+        const parsed = this.parseFullTablePath(String(raw || ''));
+        if (!parsed) return;
+        entries.push({
+          id: `tbl-${idx + 1}`,
+          catalog: parsed.catalog || legacyCat,
+          schema: parsed.schema || legacySch,
+          table: parsed.table
+        });
+      });
+      if (entries.length === 0 && (legacyCat || legacySch)) {
+        entries.push({ id: 'tbl-1', catalog: legacyCat, schema: legacySch, table: '' });
+      }
+      doc.dataSource.tableEntries = entries;
+      return entries;
+    },
+
+    syncLegacyDataSourceFields(doc) {
+      if (!doc || typeof doc !== 'object') return;
+      doc.dataSource = doc.dataSource || {};
+      const entries = Array.isArray(doc.dataSource.tableEntries) ? doc.dataSource.tableEntries : [];
+      const first = entries[0] || {};
+      doc.dataSource.catalog = first.catalog || '';
+      doc.dataSource.schema = first.schema || '';
+      doc.dataSource.tables = entries.map(e => String(e.table || '').trim()).filter(Boolean);
+    },
+
+    renderDataSourceTableEntriesHtml(doc) {
+      const entries = this.normalizeDocTableEntries(doc);
+      if (!entries.length) {
+        return `<div class="src-table-empty">No target table paths added yet. Enter a <strong>Target Table Path</strong> like <code>hive.raw.table_name</code> above and click <strong>＋ Add Path</strong> (or <strong>+</strong>).</div>`;
+      }
+      return entries.map((entry, idx) => {
+        const fullPath = this.formatFullTablePath(entry);
+        return `
+          <div class="src-table-entry-row" data-idx="${idx}" data-entry-id="${this.escapeHtml(entry.id || `tbl-${idx + 1}`)}">
+            <div class="src-table-entry-field">
+              <label class="form-label">Database / Catalog</label>
+              <input type="text" class="form-control form-control-sm src-tbl-catalog" list="dl-catalogs" value="${this.escapeHtml(entry.catalog || '')}" placeholder="e.g. hive">
+            </div>
+            <div class="src-table-entry-field">
+              <label class="form-label">Schema</label>
+              <input type="text" class="form-control form-control-sm src-tbl-schema" list="dl-schemas" value="${this.escapeHtml(entry.schema || '')}" placeholder="e.g. raw">
+            </div>
+            <div class="src-table-entry-field">
+              <label class="form-label">Table / View</label>
+              <input type="text" class="form-control form-control-sm src-tbl-name" list="dl-tables" value="${this.escapeHtml(entry.table || '')}" placeholder="e.g. table_name">
+            </div>
+            <div class="src-table-entry-meta">
+              <span class="src-full-path-pill ${fullPath ? 'is-clickable' : ''}" ${fullPath ? `data-impact-path="${this.escapeHtml(fullPath)}" role="button" tabindex="0"` : ''} title="${this.escapeHtml(fullPath ? `${fullPath} — Click to check cross-document impact` : 'Incomplete path')}">${this.escapeHtml(fullPath || '—')}</span>
+              <button type="button" class="btn btn-outline btn-sm btn-remove-src-table" data-idx="${idx}" title="Remove table path">✕</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+    },
+
+    renderDataSourceTableEntries(container) {
+      const root = container || document;
+      const listEl = root.querySelector('#src-table-paths-list') || document.getElementById('src-table-paths-list');
+      if (!listEl || !this.currentDoc) return;
+      listEl.innerHTML = this.renderDataSourceTableEntriesHtml(this.currentDoc);
+
+      const badge = document.getElementById('src-table-count-badge');
+      const count = (this.currentDoc.dataSource?.tableEntries || []).length;
+      if (badge) badge.textContent = `${count} table${count === 1 ? '' : 's'}`;
+
+      const updateRowPill = (row) => {
+        const entry = {
+          catalog: row.querySelector('.src-tbl-catalog')?.value || '',
+          schema: row.querySelector('.src-tbl-schema')?.value || '',
+          table: row.querySelector('.src-tbl-name')?.value || ''
+        };
+        const idx = Number(row.dataset.idx);
+        if (this.currentDoc?.dataSource?.tableEntries && this.currentDoc.dataSource.tableEntries[idx]) {
+          Object.assign(this.currentDoc.dataSource.tableEntries[idx], entry);
+          this.syncLegacyDataSourceFields(this.currentDoc);
+        }
+        const pill = row.querySelector('.src-full-path-pill');
+        if (pill) {
+          const fp = this.formatFullTablePath(entry);
+          pill.textContent = fp || '—';
+          pill.title = fp ? `${fp} — Click to check cross-document impact` : 'Incomplete path';
+          if (fp) {
+            pill.dataset.impactPath = fp;
+            pill.classList.add('is-clickable');
+          } else {
+            delete pill.dataset.impactPath;
+            pill.classList.remove('is-clickable');
+          }
+        }
+        this.updateStepperRailState();
+        this.refreshLineageGraphCard?.(root);
+      };
+
+      listEl.querySelectorAll('.src-table-entry-row').forEach(row => {
+        const catInp = row.querySelector('.src-tbl-catalog');
+        const schInp = row.querySelector('.src-tbl-schema');
+        const tblInp = row.querySelector('.src-tbl-name');
+        catInp?.addEventListener('input', () => updateRowPill(row));
+        schInp?.addEventListener('input', () => updateRowPill(row));
+        const handleTableInput = (autoFlash) => {
+          const raw = tblInp?.value || '';
+          if (raw.includes('.') && autoFlash) {
+            const parsed = this.parseFullTablePath(raw);
+            if (parsed) {
+              if (parsed.catalog && catInp) {
+                catInp.value = parsed.catalog;
+                catInp.classList.remove('input-auto-detected');
+                void catInp.offsetWidth;
+                catInp.classList.add('input-auto-detected');
+              }
+              if (parsed.schema && schInp) {
+                schInp.value = parsed.schema;
+                schInp.classList.remove('input-auto-detected');
+                void schInp.offsetWidth;
+                schInp.classList.add('input-auto-detected');
+              }
+              tblInp.value = parsed.table;
+            }
+          }
+          updateRowPill(row);
+        };
+        tblInp?.addEventListener('input', () => handleTableInput(false));
+        tblInp?.addEventListener('blur', () => handleTableInput(true));
+        tblInp?.addEventListener('change', () => handleTableInput(true));
+        tblInp?.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            handleTableInput(true);
+          }
+        });
+        row.querySelector('.btn-remove-src-table')?.addEventListener('click', () => {
+          const idx = Number(row.dataset.idx);
+          if (Array.isArray(this.currentDoc?.dataSource?.tableEntries)) {
+            this.currentDoc.dataSource.tableEntries.splice(idx, 1);
+            this.syncLegacyDataSourceFields(this.currentDoc);
+            this.renderDataSourceTableEntries(root);
+            this.updateStepperRailState();
+          }
+        });
+      });
+    },
+
+    addDataSourceTablePathsFromInput(rawVal, container) {
+      if (!this.currentDoc) return 0;
+      const entries = this.normalizeDocTableEntries(this.currentDoc);
+      const tokens = String(rawVal || '').split(/[\n,;]+/).map(s => s.trim()).filter(Boolean);
+      if (tokens.length === 0) return 0;
+
+      let added = 0;
+      tokens.forEach((tok, idx) => {
+        const parsed = this.parseFullTablePath(tok);
+        if (!parsed) return;
+        entries.push({
+          id: `tbl-${Date.now()}-${entries.length + idx}`,
+          catalog: parsed.catalog,
+          schema: parsed.schema,
+          table: parsed.table
+        });
+        added++;
+      });
+
+      if (added > 0) {
+        this.syncLegacyDataSourceFields(this.currentDoc);
+        this.renderDataSourceTableEntries(container);
+        this.updateStepperRailState();
+        this.showToast(`Added ${added} table path${added === 1 ? '' : 's'}`, 'success');
+      }
+      return added;
     },
 
     parseDottedTableName(rawInput) {
@@ -7925,23 +8405,14 @@ ${q.query || '-- No SQL specified'}
       let hadDots = false;
 
       tokens.forEach(tok => {
-        const cleanTok = tok.replace(/[`"[\]]/g, '').trim();
-        if (cleanTok.includes('.')) {
+        const parsed = this.parseFullTablePath(tok);
+        if (!parsed) return;
+        if (tok.includes('.')) {
           hadDots = true;
-          const parts = cleanTok.split('.').map(p => p.trim().replace(/[`"[\]]/g, '')).filter(Boolean);
-          if (parts.length >= 3) {
-            if (!detectedCatalog) detectedCatalog = parts[0];
-            if (!detectedSchema) detectedSchema = parts[1];
-            cleanTables.push(parts.slice(2).join('.'));
-          } else if (parts.length === 2) {
-            if (!detectedSchema) detectedSchema = parts[0];
-            cleanTables.push(parts[1]);
-          } else {
-            cleanTables.push(cleanTok);
-          }
-        } else {
-          cleanTables.push(cleanTok);
+          if (!detectedCatalog && parsed.catalog) detectedCatalog = parsed.catalog;
+          if (!detectedSchema && parsed.schema) detectedSchema = parsed.schema;
         }
+        cleanTables.push(parsed.table);
       });
 
       if (!hadDots) return null;
@@ -7955,257 +8426,68 @@ ${q.query || '-- No SQL specified'}
 
     applyTableAutoDetection(tableInput, isSilent = false) {
       if (!tableInput) return;
-      const rawVal = tableInput.value;
-      const parsed = this.parseDottedTableName(rawVal);
-      if (!parsed) return;
-
-      const { catalog, schema, cleanTables } = parsed;
-
-      // Update table input with cut table name only
-      tableInput.value = cleanTables;
-      if (this.currentDoc) {
-        this.currentDoc.dataSource = this.currentDoc.dataSource || {};
-        this.currentDoc.dataSource.tables = cleanTables.split(',').map(s => s.trim()).filter(Boolean);
-      }
-
-      // Check if catalog/schema addon card is present in DOM
-      let catInput = document.getElementById('doc-input-src-catalog');
-      let schInput = document.getElementById('doc-input-src-schema');
-
-      if (!catInput || !schInput) {
-        if (this.currentDoc) {
-          if (!Array.isArray(this.currentDoc.activeSections)) {
-            this.currentDoc.activeSections = this.detectActiveSections(this.currentDoc);
-          }
-          if (!this.currentDoc.activeSections.includes('catalog_schema')) {
-            this.currentDoc.activeSections.push('catalog_schema');
-          }
-        }
-
-        const gridEl = tableInput.closest('.grid-cols-2');
-        if (gridEl) {
-          const addonCardHtml = `
-            <div class="addon-section-card addon-section-entrance" id="addon-card-catalog_schema" style="margin-top: 14px; background: var(--surface-alt); border: 1px dashed var(--accent-color); border-radius: var(--border-radius-sm); padding: 12px 16px;">
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                <div style="display: flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 700; color: var(--accent-color);">
-                  <span>🏢</span>
-                  <span>Database / Catalog & Schema Scope</span>
-                </div>
-                <button type="button" class="btn-remove-addon-card" data-tab="tab-sources" data-addon-id="catalog_schema" title="Remove and return to Addons Wheel">
-                  <span>🎡</span> Remove
-                </button>
-              </div>
-              <div class="grid-cols-2">
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label class="form-label">Database / Catalog</label>
-                  <input type="text" id="doc-input-src-catalog" class="form-control" list="dl-catalogs" value="${this.escapeHtml(catalog || '')}" placeholder="e.g. EDW_PROD">
-                </div>
-                <div class="form-group" style="margin-bottom: 0;">
-                  <label class="form-label">Schema</label>
-                  <input type="text" id="doc-input-src-schema" class="form-control" list="dl-schemas" value="${this.escapeHtml(schema || '')}" placeholder="e.g. CUSTOMER">
-                </div>
-              </div>
-            </div>
-          `;
-          gridEl.insertAdjacentHTML('afterend', addonCardHtml);
-
-          const newCard = document.getElementById('addon-card-catalog_schema');
-          newCard?.querySelector('.btn-remove-addon-card')?.addEventListener('click', () => {
-            this.toggleAddonSection('tab-sources', 'catalog_schema', false);
-          });
-
-          this.updateTabWheelCount('tab-sources');
-
-          catInput = document.getElementById('doc-input-src-catalog');
-          schInput = document.getElementById('doc-input-src-schema');
-        }
-      }
-
-      if (catInput && catalog) {
-        catInput.value = catalog;
-        catInput.classList.remove('input-auto-detected');
-        void catInput.offsetWidth;
-        catInput.classList.add('input-auto-detected');
-      }
-      if (schInput && schema) {
-        schInput.value = schema;
-        schInput.classList.remove('input-auto-detected');
-        void schInput.offsetWidth;
-        schInput.classList.add('input-auto-detected');
-      }
-
-      if (this.currentDoc) {
-        this.currentDoc.dataSource = this.currentDoc.dataSource || {};
-        if (catalog) this.currentDoc.dataSource.catalog = catalog;
-        if (schema) this.currentDoc.dataSource.schema = schema;
-      }
-
-      this.updateStepperRailState();
-
-      if (!isSilent) {
-        const detectedMsg = catalog && schema
-          ? `Auto-detected Catalog "${catalog}" & Schema "${schema}" (Table: "${cleanTables}")`
-          : (schema ? `Auto-detected Schema "${schema}" (Table: "${cleanTables}")` : `Auto-detected Catalog "${catalog}"`);
-        this.showToast(detectedMsg, 'success');
+      const rawVal = tableInput.value.trim();
+      if (!rawVal) return;
+      const added = this.addDataSourceTablePathsFromInput(rawVal);
+      if (added > 0) {
+        tableInput.value = '';
+      } else if (!isSilent) {
+        this.showToast('Enter a table path such as hive.raw.table_name', 'warning');
       }
     },
 
     bindDataSourceTableParser(container) {
-      const tableInput = container ? container.querySelector('#doc-input-src-tables') : document.getElementById('doc-input-src-tables');
+      const root = container || document;
+      this.renderDataSourceTableEntries(root);
+
+      const tableInput = root.querySelector('#doc-input-src-tables') || document.getElementById('doc-input-src-tables');
+      const addBtn = root.querySelector('#btn-add-src-table-path') || document.getElementById('btn-add-src-table-path');
+      const headerAddBtn = root.querySelector('#btn-add-src-table-header') || document.getElementById('btn-add-src-table-header');
+
+      const handleAddAction = () => {
+        if (!this.currentDoc) return;
+        const val = (tableInput?.value || '').trim();
+        if (val) {
+          if (this.addDataSourceTablePathsFromInput(val, root) > 0 && tableInput) {
+            tableInput.value = '';
+            tableInput.focus();
+          }
+          return;
+        }
+        const entries = this.normalizeDocTableEntries(this.currentDoc);
+        entries.push({ id: `tbl-${Date.now()}-${entries.length}`, catalog: '', schema: '', table: '' });
+        this.syncLegacyDataSourceFields(this.currentDoc);
+        this.renderDataSourceTableEntries(root);
+        this.updateStepperRailState();
+        const rows = (root.querySelector('#src-table-paths-list') || document.getElementById('src-table-paths-list'))?.querySelectorAll('.src-tbl-name');
+        rows?.[rows.length - 1]?.focus();
+      };
+
+      addBtn?.addEventListener('click', handleAddAction);
+      headerAddBtn?.addEventListener('click', handleAddAction);
+
       if (!tableInput) return;
-
-      tableInput.addEventListener('blur', () => {
-        this.applyTableAutoDetection(tableInput);
-      });
-
-      tableInput.addEventListener('change', () => {
-        this.applyTableAutoDetection(tableInput);
-      });
 
       tableInput.addEventListener('keydown', (e) => {
         if (e.key === 'Enter') {
-          this.applyTableAutoDetection(tableInput);
+          e.preventDefault();
+          const val = tableInput.value.trim();
+          if (val && this.addDataSourceTablePathsFromInput(val, root) > 0) {
+            tableInput.value = '';
+          }
         }
       });
 
       tableInput.addEventListener('paste', () => {
         setTimeout(() => {
-          this.applyTableAutoDetection(tableInput);
+          const val = tableInput.value;
+          if (/[\n,;]+/.test(val)) {
+            if (this.addDataSourceTablePathsFromInput(val, root) > 0) {
+              tableInput.value = '';
+            }
+          }
         }, 15);
       });
-
-      tableInput.addEventListener('input', () => {
-        const val = tableInput.value;
-        if ((val.endsWith(',') || val.endsWith(' ')) && val.includes('.')) {
-          this.applyTableAutoDetection(tableInput);
-        }
-      });
-    },
-
-    updateEditorRulesTable() {
-      const tbody = document.getElementById('tbody-doc-rules');
-      if (!tbody) return;
-      const rules = this.currentDoc?.rules || [];
-      if (rules.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="7" style="text-align: center; color: var(--text-muted); padding: 24px;">No validation rules attached yet.</td></tr>';
-      } else {
-        tbody.innerHTML = rules.map((r, idx) => `
-          <tr>
-            <td><strong>${this.escapeHtml(r.id)}</strong></td>
-            <td>
-              <div style="font-weight: 600;">${this.escapeHtml(r.name)}</div>
-              ${r.sql ? `<div style="font-family: monospace; font-size: 11px; color: var(--text-muted); max-width: 300px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;" title="${this.escapeHtml(r.sql)}">${this.escapeHtml(r.sql.replace(/\s+/g, ' '))}</div>` : ''}
-            </td>
-            <td><span class="badge badge-info">${this.escapeHtml(r.dimension)}</span></td>
-            <td>${this.getSeverityBadge(r.severity)}</td>
-            <td>${this.escapeHtml(r.expectedResult || '')}</td>
-            <td>${this.escapeHtml(r.threshold || '0')}</td>
-            <td style="white-space: nowrap;">
-              <button class="btn btn-outline btn-sm btn-doc-edit-rule" data-idx="${idx}" title="Edit rule and SQL query">✏️ Edit</button>
-              <button class="btn btn-outline btn-sm btn-doc-delete-rule" data-idx="${idx}" style="color: #ef4444;" title="Remove rule from document">🗑️</button>
-            </td>
-          </tr>
-        `).join('');
-      }
-      this.bindEditorRulesActionButtons();
-    },
-
-    bindEditorRulesActionButtons() {
-      const tbody = document.getElementById('tbody-doc-rules');
-      if (!tbody) return;
-      tbody.querySelectorAll('.btn-doc-edit-rule').forEach(b => {
-        b.onclick = (e) => {
-          const idx = parseInt(e.currentTarget.dataset.idx, 10);
-          if (this.currentDoc?.rules && this.currentDoc.rules[idx] !== undefined) {
-            this.showAddCustomRuleModal(this.currentDoc.rules[idx], idx);
-          }
-        };
-      });
-      tbody.querySelectorAll('.btn-doc-delete-rule').forEach(b => {
-        b.onclick = (e) => {
-          const idx = parseInt(e.currentTarget.dataset.idx, 10);
-          if (this.currentDoc?.rules && this.currentDoc.rules[idx] !== undefined) {
-            this.currentDoc.rules.splice(idx, 1);
-            this.updateEditorRulesTable();
-            this.showToast('Rule removed from document', 'info');
-          }
-        };
-      });
-    },
-
-    bindEditorRulesDeleteButtons() {
-      this.bindEditorRulesActionButtons();
-    },
-
-    updateEditorExecutionsTable() {
-      const tbody = document.getElementById('tbody-doc-executions');
-      if (!tbody) return;
-      const execs = this.currentDoc?.executions || [];
-      if (execs.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">No executions logged yet.</td></tr>';
-      } else {
-        tbody.innerHTML = execs.map(e => `
-          <tr>
-            <td>${new Date(e.timestamp).toLocaleString()}</td>
-            <td><span class="badge badge-info">${e.environment || 'PROD'}</span></td>
-            <td>${this.getStatusBadge(e.status)}</td>
-            <td>${(e.totalRecords || 0).toLocaleString()}</td>
-            <td style="color: var(--status-passed); font-weight: 600;">${(e.passedRecords || 0).toLocaleString()}</td>
-            <td style="color: ${e.failedRecords > 0 ? 'var(--status-failed)' : 'inherit'}; font-weight: 600;">${(e.failedRecords || 0).toLocaleString()}</td>
-            <td>${e.failurePercentage ? e.failurePercentage + '%' : '0.0%'}</td>
-            <td>${this.renderEvidenceCell(e.evidence)}</td>
-          </tr>
-        `).join('');
-      }
-    },
-
-    updateEditorIssuesTable() {
-      const tbody = document.getElementById('tbody-doc-issues');
-      if (!tbody) return;
-      const issues = this.currentDoc?.issues || [];
-      if (issues.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 24px;">No linked issues found.</td></tr>';
-      } else {
-        tbody.innerHTML = issues.map(iss => `
-          <tr>
-            <td><strong>${iss.id}</strong></td>
-            <td>${this.escapeHtml(iss.title)}</td>
-            <td>${this.getSeverityBadge(iss.severity)}</td>
-            <td>${this.getStatusBadge(iss.status)}</td>
-            <td>${this.escapeHtml(iss.owner || 'Unassigned')}</td>
-            <td>${iss.deadline || 'N/A'}</td>
-            <td>${this.escapeHtml(iss.rootCause || 'N/A')}</td>
-            <td style="text-align: right; white-space: nowrap;">
-              <div style="display: flex; gap: 6px; justify-content: flex-end;">
-                <button type="button" class="btn btn-outline btn-sm btn-edit-doc-issue" onclick="window.DQD_App.showEditIssueModalById('${this.escapeHtml(iss.id)}'); event.stopPropagation();" data-id="${this.escapeHtml(iss.id)}" title="Edit Issue">
-                  <span>✏️</span> Edit
-                </button>
-                <button type="button" class="btn btn-outline btn-sm btn-delete-doc-issue" onclick="window.DQD_App.deleteIssue('${this.escapeHtml(iss.id)}'); event.stopPropagation();" data-id="${this.escapeHtml(iss.id)}" style="color: #ef4444; border-color: rgba(239, 68, 68, 0.4);" title="Delete Issue">
-                  <span>🗑️</span> Delete
-                </button>
-              </div>
-            </td>
-          </tr>
-        `).join('');
-
-        tbody.querySelectorAll('.btn-edit-doc-issue').forEach(btn => {
-          btn.addEventListener('click', (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            const issueId = btn.dataset.id;
-            this.showEditIssueModalById(issueId);
-          });
-        });
-
-        tbody.querySelectorAll('.btn-delete-doc-issue').forEach(btn => {
-          btn.addEventListener('click', async (e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            const issueId = btn.dataset.id;
-            await this.deleteIssue(issueId);
-          });
-        });
-      }
     },
 
     updateEditorGovernanceView() {
@@ -8262,9 +8544,12 @@ ${q.query || '-- No SQL specified'}
             break;
           case 'data_source':
           case 'source_system':
-          case 'target_schema':
-            if (!doc.dataSource?.system && !(doc.dataSource?.tables && doc.dataSource.tables.length > 0)) missing.push('Data Source / Entities');
+          case 'target_schema': {
+            const hasEntries = Array.isArray(doc.dataSource?.tableEntries) && doc.dataSource.tableEntries.some(e => e.table || e.schema || e.catalog);
+            const hasTables = Array.isArray(doc.dataSource?.tables) && doc.dataSource.tables.length > 0;
+            if (!hasEntries && !hasTables) missing.push('Target Table Path(s)');
             break;
+          }
           case 'sql_query':
             const hasAnySql = (doc.sqlQueries && doc.sqlQueries.some(q => q.query && q.query.trim())) || (doc.sqlQuery && doc.sqlQuery.trim());
             if (!hasAnySql) missing.push('SQL / Code Query');
@@ -8290,13 +8575,15 @@ ${q.query || '-- No SQL specified'}
       const docTitle = doc ? (doc.title || doc.id) : docId;
 
       if (!options.silent) {
-        const confirmed = confirm(`Are you sure you want to permanently delete document "${docTitle}" (${docId})?\n\nThis cannot be undone.`);
+        const confirmed = await this.showConfirmModal(`Are you sure you want to permanently delete document "${docTitle}" (${docId})?\n\nThis cannot be undone.`, 'Delete Document', 'Delete', true);
         if (!confirmed) return false;
       }
 
       try {
         await this.dbDelete('documents', docId);
+        try { await this.dbDelete('breakdowns', docId); } catch (e) {}
         this.documents = (this.documents || []).filter(d => d.id !== docId);
+        if (typeof this.syncBreakdownsMirrorFromDocuments === 'function') this.syncBreakdownsMirrorFromDocuments();
         await this.logAudit('Document Deleted', `Deleted document: ${docTitle} [${docId}]`, (this.currentUser && this.currentUser.username) || 'User', docId);
         this.updateSidebarBadges();
 
@@ -8339,11 +8626,8 @@ ${q.query || '-- No SQL specified'}
           <label class="form-label">Select Components to Clone:</label>
           <div style="display: flex; flex-direction: column; gap: 8px; margin-top: 6px;">
             <label><input type="checkbox" id="clone-chk-meta" checked> Copy Metadata & Executive Summary</label>
-            <label><input type="checkbox" id="clone-chk-sources" checked> Copy Data Sources & Column Mappings</label>
+            <label><input type="checkbox" id="clone-chk-sources" checked> Copy Data Sources</label>
             <label><input type="checkbox" id="clone-chk-sql" checked> Copy SQL Queries & Comments</label>
-            <label><input type="checkbox" id="clone-chk-rules" checked> Copy Associated Validation Rules</label>
-            <label><input type="checkbox" id="clone-chk-exec"> Copy Previous Execution Results (Unchecked by default)</label>
-            <label><input type="checkbox" id="clone-chk-issues"> Copy Linked Issues & Defect Statuses</label>
             <label><input type="checkbox" id="clone-chk-approvals"> Copy Approvals (Unchecked: resets to Draft)</label>
           </div>
         </div>
@@ -8380,12 +8664,12 @@ ${q.query || '-- No SQL specified'}
             sqlNotes: document.getElementById('clone-chk-sql').checked ? source.sqlNotes : '',
             sqlQueries: document.getElementById('clone-chk-sql').checked ? JSON.parse(JSON.stringify(source.sqlQueries || [])) : [],
             expectedResult: source.expectedResult,
-            actualResult: document.getElementById('clone-chk-exec').checked ? source.actualResult : '',
+            actualResult: '',
             threshold: source.threshold,
             remediation: source.remediation,
-            rules: document.getElementById('clone-chk-rules').checked ? JSON.parse(JSON.stringify(source.rules || [])) : [],
-            executions: document.getElementById('clone-chk-exec').checked ? JSON.parse(JSON.stringify(source.executions || [])) : [],
-            issues: document.getElementById('clone-chk-issues').checked ? JSON.parse(JSON.stringify(source.issues || [])) : [],
+            rules: [],
+            executions: [],
+            issues: [],
             approvals: document.getElementById('clone-chk-approvals').checked ? JSON.parse(JSON.stringify(source.approvals || [])) : [],
             screenshots: Array.isArray(source.screenshots) ? JSON.parse(JSON.stringify(source.screenshots)) : [],
             notes: source.notes || '',
@@ -8497,6 +8781,15 @@ ${q.query || '-- No SQL specified'}
 
         return true;
       });
+
+      if (activeFilter === 'all') {
+        const activeProf = this.getActiveProfileKey();
+        filteredTemplates.sort((a, b) => {
+          const am = (a.teamProfile || 'data_quality') === activeProf ? 0 : 1;
+          const bm = (b.teamProfile || 'data_quality') === activeProf ? 0 : 1;
+          return am - bm;
+        });
+      }
 
       container.innerHTML = `
         <div class="card">
@@ -8695,7 +8988,7 @@ ${q.query || '-- No SQL specified'}
           const tplId = btn.dataset.id;
           const tpl = this.templates.find(t => t.id === tplId);
           if (!tpl) return;
-          if (confirm(`Are you sure you want to delete template "${tpl.name}"?`)) {
+          if (await this.showConfirmModal(`Are you sure you want to delete template "${tpl.name}"?`, 'Delete Template', 'Delete', true)) {
             await this.dbDelete('templates', tplId);
             this.templates = this.templates.filter(t => t.id !== tplId);
             this.renderTemplates(container);
@@ -8866,7 +9159,7 @@ ${q.query || '-- No SQL specified'}
         { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
         { label: 'Save Template', class: 'btn-primary', action: async () => {
           const name = document.getElementById('tpl-in-name')?.value.trim();
-          if (!name) return alert('Template Name is required');
+          if (!name) { this.showToast('Template Name is required', 'warning'); return; }
           const dialect = document.getElementById('tpl-in-dialect')?.value || 'Trino';
           const sqlQuery = document.getElementById('tpl-in-sql')?.value.trim() || '';
           const teamProfile = document.getElementById('tpl-in-team-profile')?.value || 'data_quality';
@@ -8961,715 +9254,72 @@ WHERE order_id IS NULL
       }
     },
 
-    // ====================================================================
-    // 10. VIEW: VALIDATION RULES CATALOG
-    // ====================================================================
-
-    renderRules(container) {
-      container.innerHTML = `
-        <div class="card">
-          <div class="card-header">
-            <div style="display: flex; gap: 12px; align-items: center;">
-              <input type="text" id="rule-filter-search" class="form-control" style="width: 240px;" placeholder="Search rules by ID, name...">
-              <select id="rule-filter-dim" class="form-control" style="width: 170px;">
-                <option value="">All Dimensions</option>
-                <option value="Completeness">Completeness</option>
-                <option value="Uniqueness">Uniqueness</option>
-                <option value="Validity">Validity</option>
-                <option value="Accuracy">Accuracy</option>
-                <option value="Consistency">Consistency</option>
-                <option value="Timeliness">Timeliness</option>
-                <option value="Referential integrity">Referential integrity</option>
-                <option value="Reconciliation">Reconciliation</option>
-                <option value="Freshness">Freshness</option>
-              </select>
-            </div>
-            <div style="display: flex; gap: 8px;">
-              <button class="btn btn-outline btn-sm" id="btn-import-rules-csv">📥 Import CSV / Excel</button>
-              <button class="btn btn-outline btn-sm" id="btn-export-rules-csv">💾 Export CSV</button>
-              <button class="btn btn-outline btn-sm" id="btn-export-rules-xlsx">📊 Export Excel</button>
-              <button class="btn btn-primary btn-sm" id="btn-add-new-rule">➕ New Rule</button>
-            </div>
-          </div>
-          <div class="card-body" style="padding: 0;">
-            <div id="rules-table-container"></div>
-          </div>
-        </div>
-      `;
-
-      this.updateRulesTable();
-
-      document.getElementById('rule-filter-search').addEventListener('input', () => this.updateRulesTable());
-      document.getElementById('rule-filter-dim').addEventListener('change', () => this.updateRulesTable());
-      document.getElementById('btn-add-new-rule').addEventListener('click', () => this.showRuleEditModal());
-      document.getElementById('btn-export-rules-csv').addEventListener('click', () => this.exportRulesToCsv());
-      document.getElementById('btn-export-rules-xlsx').addEventListener('click', () => this.exportRulesToExcel());
-      document.getElementById('btn-import-rules-csv').addEventListener('click', () => this.showRulesImportModal());
-    },
-
-    updateRulesTable() {
-      const search = (document.getElementById('rule-filter-search')?.value || '').toLowerCase();
-      const dim = document.getElementById('rule-filter-dim')?.value || '';
-
-      const filtered = this.rules.filter(r => {
-        const matchesSearch = !search ||
-          (r.id && r.id.toLowerCase().includes(search)) ||
-          (r.name && r.name.toLowerCase().includes(search)) ||
-          (r.description && r.description.toLowerCase().includes(search));
-        const matchesDim = !dim || r.dimension === dim;
-        return matchesSearch && matchesDim;
-      });
-
-      const container = document.getElementById('rules-table-container');
-      if (!container) return;
-
-      if (filtered.length === 0) {
-        container.innerHTML = `<div style="padding: 36px; text-align: center; color: var(--text-muted);">No validation rules match filter.</div>`;
-        return;
-      }
-
-      container.innerHTML = `
-        <div class="table-responsive">
-          <table class="table-custom">
-            <thead>
-              <tr>
-                <th>Rule ID</th>
-                <th>Rule Name</th>
-                <th>Dimension</th>
-                <th>Severity</th>
-                <th>Expected Result</th>
-                <th>Threshold</th>
-                <th>Dialect</th>
-                <th style="text-align: right;">Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${filtered.map(r => `
-                <tr>
-                  <td><strong>${r.id}</strong></td>
-                  <td>
-                    <strong>${this.escapeHtml(r.name)}</strong>
-                    <div style="font-size: 11px; color: var(--text-muted);">${this.escapeHtml(r.description || '')}</div>
-                  </td>
-                  <td><span class="badge badge-info">${r.dimension || 'General'}</span></td>
-                  <td>${this.getSeverityBadge(r.severity)}</td>
-                  <td>${this.escapeHtml(r.expectedResult || '')}</td>
-                  <td>${r.threshold || '0'}</td>
-                  <td><span style="font-family: monospace; font-size: 11px;">${r.dialect || 'ANSI SQL'}</span></td>
-                  <td style="text-align: right; white-space: nowrap;">
-                    <button class="btn btn-outline btn-sm btn-rule-edit" data-id="${r.id}">Edit</button>
-                    <button class="btn btn-danger btn-sm btn-rule-delete" data-id="${r.id}">&times;</button>
-                  </td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      `;
-
-      container.querySelectorAll('.btn-rule-edit').forEach(b => {
-        b.addEventListener('click', () => {
-          const rule = this.rules.find(r => r.id === b.dataset.id);
-          if (rule) this.showRuleEditModal(rule);
-        });
-      });
-
-      container.querySelectorAll('.btn-rule-delete').forEach(b => {
-        b.addEventListener('click', async () => {
-          if (confirm(`Delete rule ${b.dataset.id}?`)) {
-            await this.dbDelete('rules', b.dataset.id);
-            this.rules = this.rules.filter(r => r.id !== b.dataset.id);
-            this.updateSidebarBadges();
-            this.updateRulesTable();
-            this.showToast('Rule deleted', 'success');
-          }
-        });
-      });
-    },
-
-    showRuleEditModal(rule = null) {
-      const isEdit = !!rule;
-      const r = rule || {
-        id: 'RULE-' + Math.floor(1000 + Math.random() * 9000),
-        name: '',
-        dimension: 'Completeness',
-        severity: 'High',
-        description: '',
-        sql: 'SELECT * FROM table WHERE condition;',
-        expectedResult: '0 rows returned',
-        threshold: '0',
-        owner: '',
-        dialect: 'Snowflake'
-      };
-
-      this.openModal(isEdit ? `Edit Rule: ${r.id}` : 'Create New Validation Rule', `
-        <div class="grid-cols-2">
-          <div class="form-group">
-            <label class="form-label required">Rule ID</label>
-            <input type="text" id="rm-in-id" class="form-control" value="${r.id}" ${isEdit ? 'readonly' : ''}>
-          </div>
-          <div class="form-group">
-            <label class="form-label required">Rule Name</label>
-            <input type="text" id="rm-in-name" class="form-control" value="${this.escapeHtml(r.name)}" placeholder="e.g. Customer ID Uniqueness">
-          </div>
-        </div>
-
-        <div class="grid-cols-3">
-          <div class="form-group">
-            <label class="form-label">Quality Dimension</label>
-            <select id="rm-in-dim" class="form-control">
-              <option value="Completeness" ${r.dimension === 'Completeness' ? 'selected' : ''}>Completeness</option>
-              <option value="Uniqueness" ${r.dimension === 'Uniqueness' ? 'selected' : ''}>Uniqueness</option>
-              <option value="Validity" ${r.dimension === 'Validity' ? 'selected' : ''}>Validity</option>
-              <option value="Accuracy" ${r.dimension === 'Accuracy' ? 'selected' : ''}>Accuracy</option>
-              <option value="Consistency" ${r.dimension === 'Consistency' ? 'selected' : ''}>Consistency</option>
-              <option value="Timeliness" ${r.dimension === 'Timeliness' ? 'selected' : ''}>Timeliness</option>
-              <option value="Referential integrity" ${r.dimension === 'Referential integrity' ? 'selected' : ''}>Referential integrity</option>
-              <option value="Reconciliation" ${r.dimension === 'Reconciliation' ? 'selected' : ''}>Reconciliation</option>
-              <option value="Freshness" ${r.dimension === 'Freshness' ? 'selected' : ''}>Freshness</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Severity</label>
-            <select id="rm-in-sev" class="form-control">
-              <option value="Critical" ${r.severity === 'Critical' ? 'selected' : ''}>Critical</option>
-              <option value="High" ${r.severity === 'High' ? 'selected' : ''}>High</option>
-              <option value="Medium" ${r.severity === 'Medium' ? 'selected' : ''}>Medium</option>
-              <option value="Low" ${r.severity === 'Low' ? 'selected' : ''}>Low</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">SQL Dialect</label>
-            <select id="rm-in-dialect" class="form-control">
-              <option value="Snowflake" ${r.dialect === 'Snowflake' ? 'selected' : ''}>Snowflake</option>
-              <option value="PostgreSQL" ${r.dialect === 'PostgreSQL' ? 'selected' : ''}>PostgreSQL</option>
-              <option value="Trino" ${r.dialect === 'Trino' ? 'selected' : ''}>Trino</option>
-              <option value="MySQL" ${r.dialect === 'MySQL' ? 'selected' : ''}>MySQL</option>
-              <option value="SQL Server" ${r.dialect === 'SQL Server' ? 'selected' : ''}>SQL Server</option>
-              <option value="ANSI SQL" ${r.dialect === 'ANSI SQL' ? 'selected' : ''}>ANSI SQL</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="form-group">
-          <label class="form-label">Description</label>
-          <textarea id="rm-in-desc" class="form-control" rows="2">${this.escapeHtml(r.description || '')}</textarea>
-        </div>
-
-          <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label" style="display: flex; justify-content: space-between; align-items: center;">
-              <span><strong>SQL Assertion Query (Editor Workbench)</strong></span>
-              <span style="font-size: 11px; font-weight: normal; color: var(--text-muted);">Tab key indents 2 spaces • Exact assertion logic preserved</span>
-            </label>
-            <div class="sql-editor-container" style="border: 1px solid var(--surface-border-strong); border-radius: 6px; overflow: hidden; background: #1E293B;">
-              <div class="sql-editor-toolbar" style="background: #0F172A; padding: 7px 12px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #334155; font-size: 11px; color: #94A3B8;">
-                <div class="sql-toolbar-left" style="display: flex; align-items: center; gap: 8px;">
-                  <span style="display: inline-flex; align-items: center; gap: 5px;">
-                    <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #10B981;"></span>
-                    Dialect: <strong id="rm-in-sql-dialect-badge" style="color: #38BDF8;">${this.escapeHtml(r.dialect || 'Snowflake')}</strong>
-                  </span>
-                  <span style="opacity: 0.4;">|</span>
-                  <span id="rm-in-sql-stats" style="color: #CBD5E1;">1 line</span>
-                </div>
-                <div class="sql-toolbar-right" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-                  <select id="rm-in-sql-snippet-select" class="form-control form-control-sm" style="padding: 2px 8px; font-size: 11px; height: 26px; width: 175px; background: #334155 !important; color: #FFFFFF !important; border: 1px solid #64748B !important; font-weight: 500;">
-                    <option value="">⚡ Insert Assertion Template...</option>
-                    <option value="null_check">Null / Missing Value Check</option>
-                    <option value="duplicate_check">Duplicate Key Check</option>
-                    <option value="range_check">Boundary & Range Check</option>
-                    <option value="referential_check">Foreign Key Orphan Check</option>
-                    <option value="date_freshness_check">Date & Freshness Lag Check</option>
-                    <option value="regex_format_check">Pattern / Regex Format Check</option>
-                  </select>
-                  <button type="button" class="btn btn-sm sql-btn-format" id="btn-format-rm-sql" style="background: #0284C7 !important; color: #FFFFFF !important; border: 1px solid #38BDF8 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(2, 132, 199, 0.4);" title="Beautify Trino / ANSI SQL keywords">🎨 Format</button>
-                  <button type="button" class="btn btn-sm sql-btn-syntax" id="btn-toggle-rm-syntax" style="background: #7C3AED !important; color: #FFFFFF !important; border: 1px solid #A78BFA !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(124, 58, 237, 0.4);" title="Toggle syntax-highlighted preview">👁️ Syntax</button>
-                  <button type="button" class="btn btn-sm sql-btn-copy" id="btn-copy-rm-sql" style="background: #059669 !important; color: #FFFFFF !important; border: 1px solid #34D399 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(5, 150, 105, 0.4);" title="Copy query to clipboard">📋 Copy</button>
-                  <button type="button" class="btn btn-sm sql-btn-clear" id="btn-clear-rm-sql" style="background: #DC2626 !important; color: #FFFFFF !important; border: 1px solid #F87171 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(220, 38, 38, 0.4);" title="Clear editor content">🧹 Clear</button>
-                </div>
-              </div>
-              <div class="sql-editor-body" style="position: relative; display: flex; min-height: 180px; max-height: 280px; overflow: auto; background: #0F172A; font-family: 'Consolas', 'Fira Code', 'Courier New', monospace; font-size: 12.5px; line-height: 1.6;">
-                <div id="rm-in-sql-lines" class="sql-line-numbers" style="padding: 10px 8px; background: #090D16; color: #64748B; text-align: right; user-select: none; border-right: 1px solid #1E293B; min-width: 40px; white-space: pre-line; font-size: 12px;">1</div>
-                <textarea id="rm-in-sql" class="sql-input-area" spellcheck="false" style="flex: 1; padding: 10px 12px; background: transparent; color: #F8FAFC; border: none; outline: none; font-family: inherit; font-size: inherit; line-height: inherit; resize: none; white-space: pre; overflow-wrap: normal; overflow-x: auto;" placeholder="-- Enter SQL validation assertion here...&#10;-- Should return 0 defect rows when data quality criteria pass&#10;SELECT *&#10;FROM target_table&#10;WHERE column_name IS NULL;">${this.escapeHtml(r.sql || '')}</textarea>
-              </div>
-              <div id="rm-in-sql-preview" class="sql-syntax-preview" style="max-height: 220px; font-size: 12px; padding: 10px 14px;"></div>
-            </div>
-          </div>
-
-        <div class="grid-cols-2">
-          <div class="form-group">
-            <label class="form-label">Expected Result</label>
-            <input type="text" id="rm-in-exp" class="form-control" value="${this.escapeHtml(r.expectedResult || '')}">
-          </div>
-          <div class="form-group">
-            <label class="form-label">Threshold</label>
-            <input type="text" id="rm-in-thresh" class="form-control" value="${this.escapeHtml(r.threshold || '0')}">
-          </div>
-        </div>
-      `, [
-        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
-        { label: 'Save Rule', class: 'btn-primary', action: async () => {
-          const ruleId = document.getElementById('rm-in-id').value.trim();
-          const name = document.getElementById('rm-in-name').value.trim();
-          if (!ruleId || !name) return alert('Rule ID and Name are required.');
-
-          // Duplicate ID check for new rule
-          if (!isEdit && this.rules.some(x => x.id === ruleId)) {
-            if (!confirm(`A rule with ID "${ruleId}" already exists. Overwrite?`)) return;
-          }
-
-          const savedRule = {
-            id: ruleId,
-            name,
-            dimension: document.getElementById('rm-in-dim').value,
-            severity: document.getElementById('rm-in-sev').value,
-            dialect: document.getElementById('rm-in-dialect').value,
-            description: document.getElementById('rm-in-desc').value.trim(),
-            sql: document.getElementById('rm-in-sql').value.trim(),
-            expectedResult: document.getElementById('rm-in-exp').value.trim(),
-            threshold: document.getElementById('rm-in-thresh').value.trim()
-          };
-
-          await this.dbPut('rules', savedRule);
-          const idx = this.rules.findIndex(x => x.id === savedRule.id);
-          if (idx >= 0) this.rules[idx] = savedRule;
-          else this.rules.unshift(savedRule);
-
-          this.closeModal();
-          this.updateSidebarBadges();
-          this.updateRulesTable();
-          this.showToast('Validation rule saved', 'success');
-        }}
-      ], { size: 'lg' });
-
-      // Initialize the modal SQL Editor controls
-      this.initModalSqlEditorControls({
-        textareaId: 'rm-in-sql',
-        linesId: 'rm-in-sql-lines',
-        statsId: 'rm-in-sql-stats',
-        dialectSelectId: 'rm-in-dialect',
-        dialectBadgeId: 'rm-in-sql-dialect-badge',
-        formatBtnId: 'btn-format-rm-sql',
-        syntaxBtnId: 'btn-toggle-rm-syntax',
-        copyBtnId: 'btn-copy-rm-sql',
-        clearBtnId: 'btn-clear-rm-sql',
-        previewId: 'rm-in-sql-preview',
-        snippetSelectId: 'rm-in-sql-snippet-select'
-      });
-    },
-
-    showRulePickerModal() {
-      this.openModal('Select Rules from Catalog', `
-        <div class="table-responsive" style="max-height: 400px; overflow: auto;">
-          <table class="table-custom">
-            <thead>
-              <tr>
-                <th></th>
-                <th>ID</th>
-                <th>Name</th>
-                <th>Dimension</th>
-                <th>Severity</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${this.rules.map(r => `
-                <tr>
-                  <td><input type="checkbox" class="chk-pick-rule" data-id="${r.id}"></td>
-                  <td><strong>${r.id}</strong></td>
-                  <td>${this.escapeHtml(r.name)}</td>
-                  <td><span class="badge badge-info">${r.dimension}</span></td>
-                  <td>${this.getSeverityBadge(r.severity)}</td>
-                </tr>
-              `).join('')}
-            </tbody>
-          </table>
-        </div>
-      `, [
-        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
-        { label: 'Add Selected Rules', class: 'btn-primary', action: () => {
-          const checked = document.querySelectorAll('.chk-pick-rule:checked');
-          checked.forEach(chk => {
-            const rule = this.rules.find(r => r.id === chk.dataset.id);
-            if (rule && !this.currentDoc.rules.some(r => r.id === rule.id)) {
-              this.currentDoc.rules.push(JSON.parse(JSON.stringify(rule)));
-            }
-          });
-          this.closeModal();
-          this.updateEditorRulesTable();
-          this.showToast('Rules added to document', 'success');
-        }}
-      ]);
-    },
-
-    showAddCustomRuleModal(ruleToEdit = null, ruleIndex = null) {
-      const isEdit = ruleToEdit !== null && ruleIndex !== null;
-      const initialRule = ruleToEdit || {
-        id: 'RULE-' + Math.floor(1000 + Math.random() * 9000),
-        name: '',
-        dimension: 'Completeness',
-        severity: 'High',
-        dialect: (this.currentDoc && this.currentDoc.sqlDialect) || 'Snowflake',
-        description: '',
-        sql: '',
-        expectedResult: '0 defect rows returned (100% Pass)',
-        threshold: '0'
-      };
-
-      const modalTitle = isEdit ? `Edit Custom Rule: ${initialRule.name || initialRule.id}` : 'Add Custom Rule to Document';
-
-      const modalHtml = `
-        <div style="display: flex; flex-direction: column; gap: 14px;">
-          <div class="grid-cols-2">
-            <div class="form-group" style="margin-bottom: 0;">
-              <label class="form-label required">Rule Name / Assertion Target</label>
-              <input type="text" id="custom-rule-name" class="form-control" value="${this.escapeHtml(initialRule.name || '')}" placeholder="e.g. Account Balance Not Negative & Non-Null">
-            </div>
-            <div class="form-group" style="margin-bottom: 0;">
-              <label class="form-label">Quality Dimension</label>
-              <select id="custom-rule-dim" class="form-control">
-                ${['Completeness', 'Uniqueness', 'Validity', 'Accuracy', 'Consistency', 'Freshness', 'Timeliness', 'Referential integrity', 'Reconciliation'].map(d => `
-                  <option value="${d}" ${initialRule.dimension === d ? 'selected' : ''}>${d}</option>
-                `).join('')}
-              </select>
-            </div>
-          </div>
-
-          <div class="grid-cols-3">
-            <div class="form-group" style="margin-bottom: 0;">
-              <label class="form-label">Severity Classification</label>
-              <select id="custom-rule-sev" class="form-control">
-                ${['Critical', 'High', 'Medium', 'Low'].map(s => `
-                  <option value="${s}" ${initialRule.severity === s ? 'selected' : ''}>${s}</option>
-                `).join('')}
-              </select>
-            </div>
-            <div class="form-group" style="margin-bottom: 0;">
-              <label class="form-label">SQL Dialect</label>
-              <select id="custom-rule-dialect" class="form-control">
-                ${['Snowflake', 'Trino', 'PostgreSQL', 'MySQL', 'BigQuery', 'SQL Server', 'ANSI SQL'].map(dia => `
-                  <option value="${dia}" ${initialRule.dialect === dia ? 'selected' : ''}>${dia}</option>
-                `).join('')}
-              </select>
-            </div>
-            <div class="form-group" style="margin-bottom: 0;">
-              <label class="form-label">Tolerance Threshold</label>
-              <input type="text" id="custom-rule-thresh" class="form-control" value="${this.escapeHtml(initialRule.threshold || '0')}" placeholder="e.g. 0 or <= 0.05%">
-            </div>
-          </div>
-
-          <div class="form-group" style="margin-bottom: 0;">
-            <label class="form-label" style="display: flex; justify-content: space-between; align-items: center;">
-              <span><strong>SQL Assertion Query (Editor Workbench)</strong></span>
-              <span style="font-size: 11px; font-weight: normal; color: var(--text-muted);">Tab key indents 2 spaces • Exact assertion logic preserved</span>
-            </label>
-            <div class="sql-editor-container" style="border: 1px solid var(--surface-border-strong); border-radius: 6px; overflow: hidden; background: #1E293B;">
-              <div class="sql-editor-toolbar" style="background: #0F172A; padding: 7px 12px; display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid #334155; font-size: 11px; color: #94A3B8;">
-                <div class="sql-toolbar-left" style="display: flex; align-items: center; gap: 8px;">
-                  <span style="display: inline-flex; align-items: center; gap: 5px;">
-                    <span style="display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #10B981;"></span>
-                    Dialect: <strong id="custom-rule-sql-dialect-badge" style="color: #38BDF8;">${this.escapeHtml(initialRule.dialect || 'Snowflake')}</strong>
-                  </span>
-                  <span style="opacity: 0.4;">|</span>
-                  <span id="custom-rule-sql-stats" style="color: #CBD5E1;">1 line</span>
-                </div>
-                <div class="sql-toolbar-right" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-                  <select id="custom-rule-sql-snippet-select" class="form-control form-control-sm" style="padding: 2px 8px; font-size: 11px; height: 26px; width: 175px; background: #334155 !important; color: #FFFFFF !important; border: 1px solid #64748B !important; font-weight: 500;">
-                    <option value="">⚡ Insert Assertion Template...</option>
-                    <option value="null_check">Null / Missing Value Check</option>
-                    <option value="duplicate_check">Duplicate Key Check</option>
-                    <option value="range_check">Boundary & Range Check</option>
-                    <option value="referential_check">Foreign Key Orphan Check</option>
-                    <option value="date_freshness_check">Date & Freshness Lag Check</option>
-                    <option value="regex_format_check">Pattern / Regex Format Check</option>
-                  </select>
-                  <button type="button" class="btn btn-sm sql-btn-format" id="btn-format-custom-rule-sql" style="background: #0284C7 !important; color: #FFFFFF !important; border: 1px solid #38BDF8 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(2, 132, 199, 0.4);" title="Beautify Trino / ANSI SQL keywords">🎨 Format</button>
-                  <button type="button" class="btn btn-sm sql-btn-syntax" id="btn-toggle-custom-rule-syntax" style="background: #7C3AED !important; color: #FFFFFF !important; border: 1px solid #A78BFA !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(124, 58, 237, 0.4);" title="Toggle syntax-highlighted preview">👁️ Syntax</button>
-                  <button type="button" class="btn btn-sm sql-btn-copy" id="btn-copy-custom-rule-sql" style="background: #059669 !important; color: #FFFFFF !important; border: 1px solid #34D399 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(5, 150, 105, 0.4);" title="Copy query to clipboard">📋 Copy</button>
-                  <button type="button" class="btn btn-sm sql-btn-clear" id="btn-clear-custom-rule-sql" style="background: #DC2626 !important; color: #FFFFFF !important; border: 1px solid #F87171 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(220, 38, 38, 0.4);" title="Clear editor content">🧹 Clear</button>
-                </div>
-              </div>
-              <div class="sql-editor-body" style="position: relative; display: flex; min-height: 180px; max-height: 280px; overflow: auto; background: #0F172A; font-family: 'Consolas', 'Fira Code', 'Courier New', monospace; font-size: 12.5px; line-height: 1.6;">
-                <div id="custom-rule-sql-lines" class="sql-line-numbers" style="padding: 10px 8px; background: #090D16; color: #64748B; text-align: right; user-select: none; border-right: 1px solid #1E293B; min-width: 40px; white-space: pre-line; font-size: 12px;">1</div>
-                <textarea id="custom-rule-sql" class="sql-input-area" spellcheck="false" style="flex: 1; padding: 10px 12px; background: transparent; color: #F8FAFC; border: none; outline: none; font-family: inherit; font-size: inherit; line-height: inherit; resize: none; white-space: pre; overflow-wrap: normal; overflow-x: auto;" placeholder="-- Enter SQL validation assertion here...&#10;-- Should return 0 defect rows when data quality criteria pass&#10;SELECT *&#10;FROM target_table&#10;WHERE column_name IS NULL;">${this.escapeHtml(initialRule.sql || '')}</textarea>
-              </div>
-              <div id="custom-rule-sql-preview" class="sql-syntax-preview" style="max-height: 220px; font-size: 12px; padding: 10px 14px;"></div>
-            </div>
-          </div>
-
-          <div class="grid-cols-2">
-            <div class="form-group" style="margin-bottom: 0;">
-              <label class="form-label">Expected Result</label>
-              <input type="text" id="custom-rule-exp" class="form-control" value="${this.escapeHtml(initialRule.expectedResult || '0 defect rows returned (100% Pass)')}" placeholder="e.g. 0 rows returned">
-            </div>
-            <div class="form-group" style="margin-bottom: 0;">
-              <label class="form-label">Description / Business Context</label>
-              <input type="text" id="custom-rule-desc" class="form-control" value="${this.escapeHtml(initialRule.description || '')}" placeholder="e.g. Verifies data conformance and integrity criteria">
-            </div>
-          </div>
-        </div>
-      `;
-
-      this.openModal(modalTitle, modalHtml, [
-        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
-        { 
-          label: isEdit ? 'Update Rule' : 'Add Rule to Document', 
-          class: 'btn-primary', 
-          action: () => {
-            const name = document.getElementById('custom-rule-name')?.value.trim();
-            if (!name) {
-              this.showToast('Rule Name is required', 'error');
-              return;
-            }
-
-            const sql = document.getElementById('custom-rule-sql')?.value.trim() || '';
-            const dimension = document.getElementById('custom-rule-dim')?.value || 'Completeness';
-            const severity = document.getElementById('custom-rule-sev')?.value || 'High';
-            const dialect = document.getElementById('custom-rule-dialect')?.value || 'Snowflake';
-            const threshold = document.getElementById('custom-rule-thresh')?.value.trim() || '0';
-            const expectedResult = document.getElementById('custom-rule-exp')?.value.trim() || '0 rows';
-            const description = document.getElementById('custom-rule-desc')?.value.trim() || '';
-
-            if (isEdit) {
-              this.currentDoc.rules[ruleIndex] = {
-                ...initialRule,
-                name,
-                dimension,
-                severity,
-                dialect,
-                sql,
-                threshold,
-                expectedResult,
-                description
-              };
-              this.showToast(`Rule "${name}" updated in document`, 'success');
-            } else {
-              const newRule = {
-                id: initialRule.id || ('RULE-' + Math.floor(1000 + Math.random() * 9000)),
-                name,
-                dimension,
-                severity,
-                dialect,
-                sql,
-                threshold,
-                expectedResult,
-                description
-              };
-              if (!Array.isArray(this.currentDoc.rules)) this.currentDoc.rules = [];
-              this.currentDoc.rules.push(newRule);
-              this.showToast('Custom rule added to document', 'success');
-            }
-
-            this.closeModal();
-            this.updateEditorRulesTable();
-          }
-        }
-      ], { size: 'lg' });
-
-      // Initialize the modal SQL Editor controls
-      this.initModalSqlEditorControls({
-        textareaId: 'custom-rule-sql',
-        linesId: 'custom-rule-sql-lines',
-        statsId: 'custom-rule-sql-stats',
-        dialectSelectId: 'custom-rule-dialect',
-        dialectBadgeId: 'custom-rule-sql-dialect-badge',
-        formatBtnId: 'btn-format-custom-rule-sql',
-        syntaxBtnId: 'btn-toggle-custom-rule-syntax',
-        copyBtnId: 'btn-copy-custom-rule-sql',
-        clearBtnId: 'btn-clear-custom-rule-sql',
-        previewId: 'custom-rule-sql-preview',
-        snippetSelectId: 'custom-rule-sql-snippet-select'
-      });
-    },
-
     // Modal SQL Editor Interactive Controls Helper
     initModalSqlEditorControls(cfg) {
+      if (!cfg || !cfg.textareaId) return;
       const textarea = document.getElementById(cfg.textareaId);
-      const lineNumbers = document.getElementById(cfg.linesId);
-      const stats = document.getElementById(cfg.statsId);
-      const dialectSelect = document.getElementById(cfg.dialectSelectId);
-      const dialectBadge = document.getElementById(cfg.dialectBadgeId);
-      const formatBtn = document.getElementById(cfg.formatBtnId);
-      const syntaxBtn = document.getElementById(cfg.syntaxBtnId);
-      const copyBtn = document.getElementById(cfg.copyBtnId);
-      const clearBtn = document.getElementById(cfg.clearBtnId);
-      const preview = document.getElementById(cfg.previewId);
-      const snippetSelect = document.getElementById(cfg.snippetSelectId);
-
       if (!textarea) return;
-
-      const updateLinesAndStats = () => {
-        const val = textarea.value || '';
-        const lines = (val.match(/\n/g) || []).length + 1;
-        let numStr = '';
-        for (let i = 1; i <= lines; i++) numStr += i + '\n';
-        if (lineNumbers) lineNumbers.textContent = numStr;
-        if (stats) {
-          stats.textContent = `${lines} line${lines > 1 ? 's' : ''} • ${val.length} char${val.length === 1 ? '' : 's'}`;
-        }
-        if (preview && preview.classList.contains('active')) {
-          preview.innerHTML = this.highlightTrinoSql(val);
+      const linesEl = cfg.linesId ? document.getElementById(cfg.linesId) : null;
+      const statsEl = cfg.statsId ? document.getElementById(cfg.statsId) : null;
+      const dialectSel = cfg.dialectSelectId ? document.getElementById(cfg.dialectSelectId) : null;
+      const dialectBadge = cfg.dialectBadgeId ? document.getElementById(cfg.dialectBadgeId) : null;
+      const formatBtn = cfg.formatBtnId ? document.getElementById(cfg.formatBtnId) : null;
+      const syntaxBtn = cfg.syntaxBtnId ? document.getElementById(cfg.syntaxBtnId) : null;
+      const copyBtn = cfg.copyBtnId ? document.getElementById(cfg.copyBtnId) : null;
+      const clearBtn = cfg.clearBtnId ? document.getElementById(cfg.clearBtnId) : null;
+      const previewEl = cfg.previewId ? document.getElementById(cfg.previewId) : null;
+      const snippetSel = cfg.snippetSelectId ? document.getElementById(cfg.snippetSelectId) : null;
+      const updateMeta = () => {
+        const val = textarea.value || "";
+        const lineCount = Math.max(1, val.split("\n").length);
+        if (linesEl) linesEl.textContent = Array.from({ length: lineCount }, (_, i) => i + 1).join("\n");
+        if (statsEl) statsEl.textContent = lineCount + " lines • " + val.length + " chars";
+        if (previewEl && previewEl.style.display !== "none" && typeof this.highlightTrinoSql === "function") {
+          previewEl.innerHTML = "<code>" + this.highlightTrinoSql(val) + "</code>";
         }
       };
-
-      // Synchronize scrolling between editor and line numbers
-      textarea.addEventListener('scroll', () => {
-        if (lineNumbers) lineNumbers.scrollTop = textarea.scrollTop;
-        if (preview && preview.classList.contains('active')) preview.scrollTop = textarea.scrollTop;
-      });
-
-      // Update on input, keyup, change
-      textarea.addEventListener('input', updateLinesAndStats);
-      textarea.addEventListener('keyup', updateLinesAndStats);
-
-      // Support Tab key indentation (2 spaces) without losing focus
-      textarea.addEventListener('keydown', (e) => {
-        if (e.key === 'Tab') {
-          e.preventDefault();
-          const start = textarea.selectionStart;
-          const end = textarea.selectionEnd;
-          const val = textarea.value;
-          textarea.value = val.substring(0, start) + '  ' + val.substring(end);
-          textarea.selectionStart = textarea.selectionEnd = start + 2;
-          updateLinesAndStats();
-        }
-      });
-
-      // Dialect sync
-      if (dialectSelect && dialectBadge) {
-        dialectSelect.addEventListener('change', (e) => {
-          dialectBadge.textContent = e.target.value;
-        });
+      textarea.addEventListener("input", updateMeta);
+      textarea.addEventListener("scroll", () => { if (linesEl) linesEl.scrollTop = textarea.scrollTop; });
+      if (dialectSel && dialectBadge) {
+        dialectBadge.textContent = dialectSel.value || "ANSI SQL";
+        dialectSel.addEventListener("change", () => { dialectBadge.textContent = dialectSel.value || "ANSI SQL"; });
       }
-
-      // Format SQL
       if (formatBtn) {
-        formatBtn.onclick = () => {
-          if (!textarea.value.trim()) return;
-          textarea.value = this.beautifyTrinoSql(textarea.value);
-          updateLinesAndStats();
-          this.showToast('SQL formatted & keywords capitalized', 'success');
-        };
-      }
-
-      // Toggle Syntax Preview
-      if (syntaxBtn && preview) {
-        syntaxBtn.onclick = () => {
-          if (preview.classList.contains('active')) {
-            preview.classList.remove('active');
-            syntaxBtn.classList.remove('active');
-          } else {
-            preview.innerHTML = this.highlightTrinoSql(textarea.value);
-            preview.classList.add('active');
-            syntaxBtn.classList.add('active');
+        formatBtn.addEventListener("click", () => {
+          if (typeof this.beautifyTrinoSql === "function") {
+            textarea.value = this.beautifyTrinoSql(textarea.value);
+            updateMeta();
+            this.showToast("SQL formatted", "success");
           }
-        };
-      }
-
-      // Copy SQL
-      if (copyBtn) {
-        copyBtn.onclick = () => {
-          const text = textarea.value || '';
-          if (!text) {
-            this.showToast('SQL editor is empty', 'warning');
-            return;
-          }
-          navigator.clipboard.writeText(text).then(() => {
-            this.showToast('SQL assertion query copied to clipboard', 'success');
-          });
-        };
-      }
-
-      // Clear SQL
-      if (clearBtn) {
-        clearBtn.onclick = () => {
-          if (!textarea.value) return;
-          if (confirm('Clear SQL query from editor?')) {
-            textarea.value = '';
-            updateLinesAndStats();
-            this.showToast('SQL editor cleared', 'info');
-          }
-        };
-      }
-
-      // Snippet templates
-      if (snippetSelect) {
-        snippetSelect.addEventListener('change', (e) => {
-          const type = e.target.value;
-          if (!type) return;
-
-          const baseSnippets = {
-            null_check: `-- Completeness / Null Check Assertion\nSELECT\n  record_id,\n  column_name,\n  CURRENT_TIMESTAMP AS audit_timestamp\nFROM target_table\nWHERE column_name IS NULL;`,
-            duplicate_check: `-- Uniqueness / Primary Key Duplicate Assertion\nSELECT\n  primary_key_column,\n  COUNT(*) AS duplicate_occurrences\nFROM target_table\nGROUP BY primary_key_column\nHAVING COUNT(*) > 1;`,
-            range_check: `-- Validity / Range & Boundary Assertion\nSELECT\n  transaction_id,\n  transaction_amount\nFROM fact_orders\nWHERE transaction_amount < 0.00\n   OR transaction_amount > 100000.00;`,
-            referential_check: `-- Referential Integrity / Orphan Record Assertion\nSELECT\n  child.child_id,\n  child.parent_fk\nFROM child_table child\nLEFT JOIN parent_table parent\n  ON child.parent_fk = parent.id\nWHERE parent.id IS NULL;`,
-            date_freshness_check: `-- Freshness / Ingestion SLA Assertion\nSELECT\n  MAX(event_timestamp) AS latest_record_time,\n  DATE_DIFF('minute', MAX(event_timestamp), CURRENT_TIMESTAMP) AS lag_minutes\nFROM fact_stream_events\nHAVING DATE_DIFF('minute', MAX(event_timestamp), CURRENT_TIMESTAMP) > 60;`,
-            regex_format_check: `-- Pattern / Format Regex Validity Assertion\nSELECT\n  user_id,\n  email_address\nFROM dim_users\nWHERE NOT REGEXP_LIKE(email_address, '^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}$');`,
-            exec_verify_query: `-- Test Execution Verification Query (0 Defects Expected)\nSELECT\n  record_id,\n  customer_id,\n  status,\n  CURRENT_TIMESTAMP AS audit_timestamp\nFROM analytics.fact_orders\nWHERE status IS NULL\n   OR amount < 0;`,
-            exec_defect_audit: `-- Volume & Defect Rate Audit Query\nSELECT\n  COUNT(*) AS total_records_evaluated,\n  COUNT_IF(status = 'FAILED') AS failed_records,\n  ROUND((COUNT_IF(status = 'FAILED') * 100.0) / NULLIF(COUNT(*), 0), 4) AS defect_pct\nFROM quality_audit_log\nWHERE audit_date = CURRENT_DATE();`,
-            exec_query_id_log: `-- Warehouse Query Execution Proof & Log Reference\nENGINE: Snowflake Enterprise Data Warehouse\nQUERY_ID: 01b4e5f6-789a-bcde-f012-3456789abcde\nWAREHOUSE: ANALYTICS_WH_XLARGE\nUSER: alaa.mohamed@enterprise.org\nDURATION: 1.42s\nROWS_PROCESSED: 100,000\nDEFECTS_FOUND: 0 (PASSED)`
-          };
-          const snippets = Object.assign({}, baseSnippets, cfg.customSnippets || {});
-
-          if (snippets[type]) {
-            if (textarea.value.trim() && !confirm('Replace current editor content with template?')) {
-              e.target.value = '';
-              return;
-            }
-            textarea.value = snippets[type];
-            updateLinesAndStats();
-            this.showToast('Assertion template loaded', 'success');
-          }
-          e.target.value = '';
         });
       }
-
-      // Initial line numbers calculation
-      updateLinesAndStats();
-    },
-
-    // CSV & Excel Rule Export & Import (Formula injection protected)
-    exportRulesToCsv() {
-      const headers = ['rule_id', 'rule_name', 'dimension', 'severity', 'description', 'sql_query', 'expected_result', 'threshold', 'dialect'];
-      let csv = headers.join(',') + '\n';
-
-      this.rules.forEach(r => {
-        const row = [
-          this.sanitizeCsv(r.id),
-          this.sanitizeCsv(r.name),
-          this.sanitizeCsv(r.dimension),
-          this.sanitizeCsv(r.severity),
-          this.sanitizeCsv(r.description),
-          this.sanitizeCsv(r.sql),
-          this.sanitizeCsv(r.expectedResult),
-          this.sanitizeCsv(r.threshold),
-          this.sanitizeCsv(r.dialect || 'ANSI SQL')
-        ];
-        csv += row.map(v => `"${String(v).replace(/"/g, '""')}"`).join(',') + '\n';
-      });
-
-      this.downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8;' }), 'dqd-rules-export.csv');
-    },
-
-    exportRulesToExcel() {
-      if (!window.XLSX) {
-        alert('SheetJS (xlsx) library not loaded');
-        return;
+      if (syntaxBtn && previewEl) {
+        syntaxBtn.addEventListener("click", () => {
+          const show = previewEl.style.display === "none" || !previewEl.style.display;
+          previewEl.style.display = show ? "block" : "none";
+          textarea.style.display = show ? "none" : "block";
+          if (show && typeof this.highlightTrinoSql === "function") {
+            previewEl.innerHTML = "<code>" + this.highlightTrinoSql(textarea.value) + "</code>";
+          }
+        });
       }
-      const data = this.rules.map(r => ({
-        'Rule ID': r.id,
-        'Rule Name': r.name,
-        'Dimension': r.dimension,
-        'Severity': r.severity,
-        'Description': r.description,
-        'SQL Query': r.sql,
-        'Expected Result': r.expectedResult,
-        'Threshold': r.threshold,
-        'Dialect': r.dialect || 'ANSI SQL'
-      }));
-
-      const ws = XLSX.utils.json_to_sheet(data);
-      const wb = XLSX.utils.book_new();
-      XLSX.utils.book_append_sheet(wb, ws, 'ValidationRules');
-      XLSX.writeFile(wb, 'dqd-rules-export.xlsx');
+      if (copyBtn) {
+        copyBtn.addEventListener("click", () => {
+          navigator.clipboard?.writeText(textarea.value || "").then(() => this.showToast("SQL copied to clipboard!", "success"));
+        });
+      }
+      if (clearBtn) {
+        clearBtn.addEventListener("click", () => { textarea.value = ""; updateMeta(); });
+      }
+      if (snippetSel) {
+        snippetSel.addEventListener("change", () => {
+          if (!snippetSel.value) return;
+          textarea.value = (textarea.value ? textarea.value + "\n\n" : "") + snippetSel.value;
+          snippetSel.value = "";
+          updateMeta();
+        });
+      }
+      updateMeta();
     },
 
     sanitizeCsv(val) {
@@ -9680,102 +9330,6 @@ WHERE order_id IS NULL
         s = "'" + s;
       }
       return s;
-    },
-
-    showRulesImportModal() {
-      this.openModal('Import Rules from CSV or Excel', `
-        <div class="form-group">
-          <label class="form-label">Select .csv or .xlsx File</label>
-          <input type="file" id="import-rules-file" class="form-control" accept=".csv,.xlsx,.xls">
-        </div>
-        <div id="import-rules-preview-area" style="margin-top: 16px; display: none;">
-          <div style="font-weight: 700; margin-bottom: 6px;">Parsed Preview (First 5 Rows):</div>
-          <div class="table-responsive" style="max-height: 200px; overflow: auto; border: 1px solid var(--surface-border);">
-            <table class="table-custom" id="table-import-rules-preview"></table>
-          </div>
-        </div>
-      `, [
-        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
-        { label: 'Confirm Import', class: 'btn-primary', id: 'btn-confirm-rules-import', action: async () => {
-          if (!this._parsedImportRules || this._parsedImportRules.length === 0) {
-            alert('No valid rules found to import');
-            return;
-          }
-          let count = 0;
-          for (const r of this._parsedImportRules) {
-            await this.dbPut('rules', r);
-            const idx = this.rules.findIndex(x => x.id === r.id);
-            if (idx >= 0) this.rules[idx] = r;
-            else this.rules.push(r);
-            count++;
-          }
-          this.closeModal();
-          this.updateSidebarBadges();
-          this.updateRulesTable();
-          this.showToast(`Imported ${count} rules successfully`, 'success');
-        }}
-      ]);
-
-      const fileInput = document.getElementById('import-rules-file');
-      fileInput.addEventListener('change', (e) => {
-        const file = e.target.files[0];
-        if (!file) return;
-
-        const reader = new FileReader();
-        const isExcel = file.name.endsWith('.xlsx') || file.name.endsWith('.xls');
-
-        reader.onload = (evt) => {
-          try {
-            let records = [];
-            if (isExcel && window.XLSX) {
-              const workbook = XLSX.read(evt.target.result, { type: 'binary' });
-              const sheetName = workbook.SheetNames[0];
-              records = XLSX.utils.sheet_to_json(workbook.Sheets[sheetName]);
-            } else {
-              // Parse CSV text
-              const text = evt.target.result;
-              records = this.parseCsvText(text);
-            }
-
-            // Map keys
-            this._parsedImportRules = records.map((rec, i) => ({
-              id: rec.rule_id || rec['Rule ID'] || ('RULE-IMP-' + (i + 1)),
-              name: rec.rule_name || rec['Rule Name'] || 'Imported Rule ' + (i + 1),
-              dimension: rec.dimension || rec['Dimension'] || 'Completeness',
-              severity: rec.severity || rec['Severity'] || 'Medium',
-              description: rec.description || rec['Description'] || '',
-              sql: rec.sql_query || rec['SQL Query'] || rec.sql || '',
-              expectedResult: rec.expected_result || rec['Expected Result'] || '',
-              threshold: String(rec.threshold || rec['Threshold'] || '0'),
-              dialect: rec.dialect || rec['Dialect'] || 'ANSI SQL'
-            }));
-
-            // Display preview table
-            const previewArea = document.getElementById('import-rules-preview-area');
-            const previewTable = document.getElementById('table-import-rules-preview');
-            previewArea.style.display = 'block';
-
-            previewTable.innerHTML = `
-              <thead><tr><th>ID</th><th>Name</th><th>Dimension</th><th>Severity</th></tr></thead>
-              <tbody>
-                ${this._parsedImportRules.slice(0, 5).map(r => `
-                  <tr>
-                    <td><strong>${r.id}</strong></td>
-                    <td>${this.escapeHtml(r.name)}</td>
-                    <td>${r.dimension}</td>
-                    <td>${r.severity}</td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            `;
-          } catch (err) {
-            alert('Error parsing file: ' + err.message);
-          }
-        };
-
-        if (isExcel) reader.readAsBinaryString(file);
-        else reader.readAsText(file);
-      });
     },
 
     parseCsvText(text) {
@@ -9922,7 +9476,7 @@ WHERE order_id IS NULL
       container.querySelectorAll('.btn-delete-sql-assertion').forEach(btn => {
         btn.addEventListener('click', async () => {
           const item = (this.sqlAssertions || []).find(a => a.id === btn.dataset.id);
-          if (item && confirm(`Delete query "${item.title}" from library?`)) {
+          if (item && (await this.showConfirmModal(`Delete query "${item.title}" from library?`, 'Delete SQL Query', 'Delete', true))) {
             await this.deleteSqlAssertion(item.id);
           }
         });
@@ -9971,7 +9525,7 @@ WHERE order_id IS NULL
       const clearBtn = container.querySelector('#btn-clear-all-sql-assertions');
       if (clearBtn) {
         clearBtn.addEventListener('click', async () => {
-          if (confirm('Are you sure you want to delete all queries in the SQL Assertion Library?')) {
+          if (await this.showConfirmModal('Are you sure you want to delete all queries in the SQL Assertion Library?', 'Clear SQL Library', 'Delete All', true)) {
             await this.clearAllSqlAssertions();
           }
         });
@@ -10072,8 +9626,8 @@ WHERE order_id IS NULL
         { label: 'Save Assertion', class: 'btn-primary', action: async () => {
           const title = (document.getElementById('lib-in-title')?.value || '').trim();
           const sql = (document.getElementById('lib-in-sql')?.value || '').trim();
-          if (!title) return alert('Title is required');
-          if (!sql) return alert('SQL query is required');
+          if (!title) { this.showToast('Title is required', 'warning'); return; }
+          if (!sql) { this.showToast('SQL query is required', 'warning'); return; }
 
           const now = new Date().toISOString();
           const item = {
@@ -10195,8 +9749,8 @@ WHERE order_id IS NULL
         { label: 'Update Query', class: 'btn-primary', action: async () => {
           const title = (document.getElementById('lib-edit-title')?.value || '').trim();
           const sql = (document.getElementById('lib-edit-sql')?.value || '').trim();
-          if (!title) return alert('Title is required');
-          if (!sql) return alert('SQL query is required');
+          if (!title) { this.showToast('Title is required', 'warning'); return; }
+          if (!sql) { this.showToast('SQL query is required', 'warning'); return; }
 
           item.title = title;
           item.documentTitle = title;
@@ -10293,625 +9847,10 @@ WHERE order_id IS NULL
           this.renderSqlLibrary(document.getElementById('main-content-view'));
           this.showToast(`Successfully imported ${count} queries into SQL library`, 'success');
         } catch (err) {
-          alert('Failed to parse sql_assertions.json: ' + err.message);
+          this.showToast('Failed to parse sql_assertions.json: ' + err.message, 'error');
         }
       };
       reader.readAsText(file);
-    },
-
-    // ====================================================================
-    // 12. VIEW: TEST EXECUTIONS
-    // ====================================================================
-
-    renderEvidenceCell(evidence) {
-      if (!evidence || !String(evidence).trim()) {
-        return '<span style="color: var(--text-muted); font-size: 11px;">N/A</span>';
-      }
-      const clean = String(evidence).trim();
-      const isMultiLine = clean.includes('\n');
-      const firstLine = clean.split('\n')[0].trim();
-      const displaySnippet = firstLine.length > 55 ? firstLine.slice(0, 55) + '...' : firstLine;
-      const isSql = /^(SELECT|WITH|INSERT|UPDATE|DELETE|CREATE|ALTER|DROP|--|\/\*)/i.test(clean) || isMultiLine;
-
-      return `
-        <div style="display: flex; align-items: center; gap: 6px; max-width: 290px;" title="${this.escapeHtml(clean)}">
-          ${isSql ? '<span class="badge" style="background: rgba(14, 165, 233, 0.15); color: #0284C7; font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 3px; font-family: monospace;">SQL</span>' : ''}
-          <span style="font-family: monospace; font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 230px;">${this.escapeHtml(displaySnippet)}</span>
-        </div>
-      `;
-    },
-
-    renderExecutions(container) {
-      container.innerHTML = `
-        <div class="card">
-          <div class="card-header">
-            <span class="card-title">Test Execution Logs & Defect Measurements</span>
-            <div style="display: flex; gap: 8px;">
-              <button class="btn btn-outline btn-sm" id="btn-export-execs">Export Executions CSV</button>
-              <button class="btn btn-primary btn-sm" id="btn-log-execution-top">➕ Log Test Execution</button>
-            </div>
-          </div>
-          <div class="card-body table-responsive" style="padding: 0;">
-            <table class="table-custom">
-              <thead>
-                <tr>
-                  <th>Timestamp</th>
-                  <th>Rule ID</th>
-                  <th>Environment</th>
-                  <th>Status</th>
-                  <th>Total Records</th>
-                  <th>Passed</th>
-                  <th>Failed</th>
-                  <th>Defect Rate</th>
-                  <th>Execution Evidence / Query</th>
-                </tr>
-              </thead>
-              <tbody>
-                ${this.executions.length === 0 ? '<tr><td colspan="9" style="text-align: center; color: var(--text-muted); padding: 36px;">No test execution records recorded yet.</td></tr>' : this.executions.map(e => `
-                  <tr>
-                    <td>${new Date(e.timestamp).toLocaleString()}</td>
-                    <td><strong>${e.ruleId || 'N/A'}</strong></td>
-                    <td><span class="badge badge-info">${e.environment || 'PROD'}</span></td>
-                    <td>${this.getStatusBadge(e.status)}</td>
-                    <td>${(e.totalRecords || 0).toLocaleString()}</td>
-                    <td style="color: var(--status-passed); font-weight: 600;">${(e.passedRecords || 0).toLocaleString()}</td>
-                    <td style="color: ${e.failedRecords > 0 ? 'var(--status-failed)' : 'inherit'}; font-weight: 600;">${(e.failedRecords || 0).toLocaleString()}</td>
-                    <td>${e.failurePercentage ? e.failurePercentage + '%' : '0.0%'}</td>
-                    <td>${this.renderEvidenceCell(e.evidence)}</td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `;
-
-      document.getElementById('btn-log-execution-top').addEventListener('click', () => this.showLogExecutionModal());
-      document.getElementById('btn-export-execs').addEventListener('click', () => {
-        let csv = 'timestamp,rule_id,environment,status,total_records,passed_records,failed_records,failure_percentage,execution_evidence_query\n';
-        this.executions.forEach(e => {
-          csv += `"${e.timestamp}","${e.ruleId || ''}","${e.environment || ''}","${e.status}","${e.totalRecords || 0}","${e.passedRecords || 0}","${e.failedRecords || 0}","${e.failurePercentage || 0}","${this.sanitizeCsv(e.evidence || '').replace(/"/g, '""')}"\n`;
-        });
-        this.downloadBlob(new Blob([csv], { type: 'text/csv;charset=utf-8;' }), 'dqd-executions.csv');
-      });
-    },
-
-    showLogExecutionModal() {
-      const docDialect = this.currentDoc?.sqlDialect || (this.currentDoc?.sqlQueries && this.currentDoc.sqlQueries[0]?.dialect) || 'Snowflake';
-      
-      // Collect known rule IDs for quick autocomplete
-      const ruleOptions = new Set();
-      if (this.currentDoc && Array.isArray(this.currentDoc.rules)) {
-        this.currentDoc.rules.forEach(r => { if (r && r.id) ruleOptions.add(r.id); });
-      }
-      if (Array.isArray(this.rules)) {
-        this.rules.forEach(r => { if (r && r.id) ruleOptions.add(r.id); });
-      }
-      const allRuleOptionsHtml = Array.from(ruleOptions).map(rId => `<option value="${this.escapeHtml(rId)}"></option>`).join('');
-
-      this.openModal('Log Test Execution', `
-        <div class="grid-cols-2">
-          <div class="form-group">
-            <label class="form-label">Rule ID</label>
-            <input type="text" id="exec-in-rule" class="form-control" list="exec-rule-options" placeholder="e.g. RULE-COMP-001">
-            <datalist id="exec-rule-options">
-              ${allRuleOptionsHtml}
-            </datalist>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Environment</label>
-            <select id="exec-in-env" class="form-control">
-              <option value="PROD">PROD</option>
-              <option value="UAT">UAT</option>
-              <option value="QA">QA</option>
-              <option value="DEV">DEV</option>
-              <option value="STAGING">STAGING</option>
-            </select>
-          </div>
-        </div>
-        <div class="grid-cols-3">
-          <div class="form-group">
-            <label class="form-label">Status</label>
-            <select id="exec-in-status" class="form-control">
-              <option value="PASSED">PASSED</option>
-              <option value="FAILED">FAILED</option>
-              <option value="WARNING">WARNING</option>
-              <option value="ERROR">ERROR</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Total Records</label>
-            <input type="number" id="exec-in-total" class="form-control" value="100000">
-          </div>
-          <div class="form-group">
-            <label class="form-label">Failed Records</label>
-            <input type="number" id="exec-in-failed" class="form-control" value="0">
-          </div>
-        </div>
-
-        <div class="form-group" style="margin-bottom: 0;">
-          <label class="form-label" style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-            <span style="font-weight: 700;">Execution Evidence / Query</span>
-            <span style="font-size: 11px; color: var(--text-muted); font-weight: 500;">SQL assertion query, defect audit query, or warehouse query ID proof</span>
-          </label>
-          <div class="sql-editor-container" style="border: 1px solid #1E293B; border-radius: 8px; overflow: hidden; background: #0F172A; box-shadow: 0 4px 14px rgba(0,0,0,0.35);">
-            <div class="sql-editor-toolbar" style="display: flex; align-items: center; justify-content: space-between; padding: 6px 12px; background: #1E293B; border-bottom: 1px solid #334155; flex-wrap: wrap; gap: 8px;">
-              <div class="sql-toolbar-left" style="display: flex; align-items: center; gap: 8px; font-family: monospace; font-size: 11px; color: #94A3B8;">
-                <span class="terminal-dot red" style="display:inline-block; width:10px; height:10px; border-radius:50%; background:#EF4444;"></span>
-                <span class="terminal-dot yellow" style="display:inline-block; width:10px; height:10px; border-radius:50%; background:#F59E0B;"></span>
-                <span class="terminal-dot green" style="display:inline-block; width:10px; height:10px; border-radius:50%; background:#10B981;"></span>
-                <span class="badge" id="exec-sql-dialect-badge" style="background: #334155; color: #38BDF8; font-weight: 600; padding: 2px 7px; border-radius: 4px; font-size: 10.5px;">${docDialect}</span>
-                <span id="exec-sql-stats" style="color: #CBD5E1;">1 line</span>
-              </div>
-              <div class="sql-toolbar-right" style="display: flex; align-items: center; gap: 6px; flex-wrap: wrap;">
-                <select id="exec-sql-dialect" class="form-control form-control-sm" style="padding: 2px 8px; font-size: 11px; height: 26px; width: 125px; background: #334155 !important; color: #FFFFFF !important; border: 1px solid #64748B !important; font-weight: 500;">
-                  <option value="Snowflake" ${docDialect === 'Snowflake' ? 'selected' : ''}>Snowflake</option>
-                  <option value="Trino" ${docDialect === 'Trino' ? 'selected' : ''}>Trino</option>
-                  <option value="Databricks" ${docDialect === 'Databricks' ? 'selected' : ''}>Databricks</option>
-                  <option value="BigQuery" ${docDialect === 'BigQuery' ? 'selected' : ''}>BigQuery</option>
-                  <option value="PostgreSQL" ${docDialect === 'PostgreSQL' ? 'selected' : ''}>PostgreSQL</option>
-                  <option value="ANSI SQL" ${docDialect === 'ANSI SQL' ? 'selected' : ''}>ANSI SQL</option>
-                </select>
-                <select id="exec-sql-snippet-select" class="form-control form-control-sm" style="padding: 2px 8px; font-size: 11px; height: 26px; width: 180px; background: #334155 !important; color: #FFFFFF !important; border: 1px solid #64748B !important; font-weight: 500;">
-                  <option value="">⚡ Insert Evidence Template...</option>
-                  <option value="exec_verify_query">Verification Assertion Query</option>
-                  <option value="exec_defect_audit">Defect Rate & Volume Audit</option>
-                  <option value="exec_query_id_log">Query ID & Execution Log Proof</option>
-                  <option value="null_check">Null / Missing Value Check</option>
-                  <option value="duplicate_check">Duplicate Primary Key Check</option>
-                  <option value="range_check">Boundary & Range Check</option>
-                </select>
-                <button type="button" class="btn btn-sm sql-btn-format" id="btn-format-exec-sql" style="background: #0284C7 !important; color: #FFFFFF !important; border: 1px solid #38BDF8 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(2, 132, 199, 0.4);" title="Beautify SQL keywords">🎨 Format</button>
-                <button type="button" class="btn btn-sm sql-btn-syntax" id="btn-toggle-exec-syntax" style="background: #7C3AED !important; color: #FFFFFF !important; border: 1px solid #A78BFA !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(124, 58, 237, 0.4);" title="Toggle syntax-highlighted preview">👁️ Syntax</button>
-                <button type="button" class="btn btn-sm sql-btn-copy" id="btn-copy-exec-sql" style="background: #059669 !important; color: #FFFFFF !important; border: 1px solid #34D399 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(5, 150, 105, 0.4);" title="Copy query to clipboard">📋 Copy</button>
-                <button type="button" class="btn btn-sm sql-btn-clear" id="btn-clear-exec-sql" style="background: #DC2626 !important; color: #FFFFFF !important; border: 1px solid #F87171 !important; font-weight: 700 !important; padding: 2px 10px; font-size: 11px; height: 26px; box-shadow: 0 1px 3px rgba(220, 38, 38, 0.4);" title="Clear editor content">🧹 Clear</button>
-              </div>
-            </div>
-            <div class="sql-editor-body" style="position: relative; display: flex; min-height: 180px; max-height: 280px; overflow: auto; background: #0F172A; font-family: 'Consolas', 'Fira Code', 'Courier New', monospace; font-size: 12.5px; line-height: 1.6;">
-              <div id="exec-sql-lines" class="sql-line-numbers" style="padding: 10px 8px; background: #090D16; color: #64748B; text-align: right; user-select: none; border-right: 1px solid #1E293B; min-width: 40px; white-space: pre-line; font-size: 12px;">1</div>
-              <textarea id="exec-in-evidence" class="sql-input-area" spellcheck="false" style="flex: 1; padding: 10px 12px; background: transparent; color: #F8FAFC; border: none; outline: none; font-family: inherit; font-size: inherit; line-height: inherit; resize: none; white-space: pre; overflow-wrap: normal; overflow-x: auto;" placeholder="-- Enter execution verification SQL query, defect audit query, or warehouse query ID proof...&#10;SELECT *&#10;FROM analytics.fact_orders&#10;WHERE total_amount < 0;&#10;-- Or: Snowflake Query ID: 01a2b3c4-0000-1234-0000-000012345678"></textarea>
-            </div>
-            <div id="exec-sql-preview" class="sql-syntax-preview" style="max-height: 220px; font-size: 12px; padding: 10px 14px;"></div>
-          </div>
-        </div>
-      `, [
-        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
-        { label: 'Save Execution', class: 'btn-primary', action: async () => {
-          const total = parseInt(document.getElementById('exec-in-total').value || 0, 10);
-          const failed = parseInt(document.getElementById('exec-in-failed').value || 0, 10);
-          const passed = Math.max(0, total - failed);
-          const pct = total > 0 ? ((failed / total) * 100).toFixed(4) : 0;
-          const dialect = document.getElementById('exec-sql-dialect')?.value || docDialect;
-
-          const rec = {
-            id: 'EXEC-' + Date.now(),
-            timestamp: new Date().toISOString(),
-            ruleId: document.getElementById('exec-in-rule').value.trim(),
-            environment: document.getElementById('exec-in-env').value,
-            status: document.getElementById('exec-in-status').value,
-            totalRecords: total,
-            failedRecords: failed,
-            passedRecords: passed,
-            failurePercentage: parseFloat(pct),
-            dialect,
-            evidence: document.getElementById('exec-in-evidence').value.trim()
-          };
-
-          await this.dbPut('executions', rec);
-          this.executions.unshift(rec);
-          if (this.currentDoc) {
-            this.currentDoc.executions = this.currentDoc.executions || [];
-            this.currentDoc.executions.unshift(rec);
-          }
-          this.closeModal();
-          if (this.currentView === 'editor') {
-            this.updateEditorExecutionsTable();
-          } else {
-            this.navigateTo(this.currentView);
-          }
-          this.showToast('Test execution recorded', 'success');
-        }}
-      ], { size: 'lg' });
-
-      // Initialize the modal SQL Editor controls
-      this.initModalSqlEditorControls({
-        textareaId: 'exec-in-evidence',
-        linesId: 'exec-sql-lines',
-        statsId: 'exec-sql-stats',
-        dialectSelectId: 'exec-sql-dialect',
-        dialectBadgeId: 'exec-sql-dialect-badge',
-        formatBtnId: 'btn-format-exec-sql',
-        syntaxBtnId: 'btn-toggle-exec-syntax',
-        copyBtnId: 'btn-copy-exec-sql',
-        clearBtnId: 'btn-clear-exec-sql',
-        previewId: 'exec-sql-preview',
-        snippetSelectId: 'exec-sql-snippet-select'
-      });
-    },
-
-    // ====================================================================
-    // ====================================================================
-    // 13. VIEW: ISSUES & REMEDIATION TRACKER
-    // ====================================================================
-
-    syncAllIssues() {
-      const issueMap = new Map();
-      (this.issues || []).forEach(iss => {
-        if (iss && iss.id) issueMap.set(String(iss.id).trim(), iss);
-      });
-      (this.documents || []).forEach(doc => {
-        (doc.issues || []).forEach(iss => {
-          if (iss && iss.id && !issueMap.has(String(iss.id).trim())) {
-            issueMap.set(String(iss.id).trim(), iss);
-          }
-        });
-      });
-      if (this.currentDoc && Array.isArray(this.currentDoc.issues)) {
-        this.currentDoc.issues.forEach(iss => {
-          if (iss && iss.id && !issueMap.has(String(iss.id).trim())) {
-            issueMap.set(String(iss.id).trim(), iss);
-          }
-        });
-      }
-      this.issues = Array.from(issueMap.values());
-      return this.issues;
-    },
-
-    findIssueById(issueId) {
-      if (!issueId) return null;
-      const targetId = String(issueId).trim();
-      let found = (this.issues || []).find(i => String(i.id).trim() === targetId);
-      if (found) return found;
-
-      if (this.currentDoc && Array.isArray(this.currentDoc.issues)) {
-        found = this.currentDoc.issues.find(i => String(i.id).trim() === targetId);
-        if (found) return found;
-      }
-
-      for (const doc of (this.documents || [])) {
-        if (Array.isArray(doc.issues)) {
-          found = doc.issues.find(i => String(i.id).trim() === targetId);
-          if (found) return found;
-        }
-      }
-      return null;
-    },
-
-    showEditIssueModalById(issueId) {
-      if (!issueId) return;
-      const iss = this.findIssueById(issueId);
-      if (iss) {
-        this.showEditIssueModal(iss);
-      } else {
-        alert('Could not locate issue ID: ' + issueId);
-      }
-    },
-
-    renderIssues(container) {
-      this.syncAllIssues();
-
-      container.innerHTML = `
-        <div class="card">
-          <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-            <div>
-              <span class="card-title">Data Quality Issues & Remediation Tracker</span>
-              <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">
-                Track, edit, remediate, and resolve defects with 5-Whys root cause analysis and CAPA plans.
-              </div>
-            </div>
-            <button class="btn btn-primary btn-sm" id="btn-add-issue-top">➕ Log Issue / CAPA</button>
-          </div>
-          <div class="card-body table-responsive" style="padding: 0;">
-            <table class="table-custom">
-              <thead>
-                <tr>
-                  <th>Issue ID</th>
-                  <th>Title</th>
-                  <th>Severity</th>
-                  <th>Status</th>
-                  <th>Owner</th>
-                  <th>Deadline</th>
-                  <th>Root Cause & Corrective Action</th>
-                  <th style="text-align: right; width: 160px;">Actions</th>
-                </tr>
-              </thead>
-              <tbody id="tbody-issues-tracker">
-                ${this.issues.length === 0 ? '<tr><td colspan="8" style="text-align: center; color: var(--text-muted); padding: 36px;">No issues tracked yet. Click "➕ Log Issue / CAPA" to record a data quality defect.</td></tr>' : this.issues.map(iss => `
-                  <tr>
-                    <td><strong>${iss.id}</strong></td>
-                    <td><strong>${this.escapeHtml(iss.title)}</strong></td>
-                    <td>${this.getSeverityBadge(iss.severity)}</td>
-                    <td>${this.getStatusBadge(iss.status)}</td>
-                    <td>${this.escapeHtml(iss.owner || 'Unassigned')}</td>
-                    <td>${iss.deadline || 'N/A'}</td>
-                    <td>
-                      <div style="font-size: 12px;"><strong>Root Cause:</strong> ${this.escapeHtml(iss.rootCause || 'Under investigation')}</div>
-                      <div style="font-size: 11px; color: var(--text-muted);"><strong>CAPA:</strong> ${this.escapeHtml(iss.correctiveAction || 'Pending')}</div>
-                    </td>
-                    <td style="text-align: right; white-space: nowrap;">
-                      <div style="display: flex; gap: 6px; justify-content: flex-end;">
-                        <button type="button" class="btn btn-outline btn-sm btn-edit-issue" onclick="window.DQD_App.showEditIssueModalById('${this.escapeHtml(iss.id)}'); event.stopPropagation();" data-id="${this.escapeHtml(iss.id)}" title="Edit Issue & CAPA">
-                          <span>✏️</span> Edit
-                        </button>
-                        <button type="button" class="btn btn-outline btn-sm btn-delete-issue" onclick="window.DQD_App.deleteIssue('${this.escapeHtml(iss.id)}'); event.stopPropagation();" data-id="${this.escapeHtml(iss.id)}" style="color: #ef4444; border-color: rgba(239, 68, 68, 0.4);" title="Delete Issue">
-                          <span>🗑️</span> Delete
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                `).join('')}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      `;
-
-      document.getElementById('btn-add-issue-top').addEventListener('click', () => this.showAddIssueModal());
-
-      // Container-level delegated click listener
-      container.addEventListener('click', (e) => {
-        const editBtn = e.target.closest('.btn-edit-issue');
-        if (editBtn) {
-          e.preventDefault();
-          e.stopPropagation();
-          const issueId = editBtn.dataset.id;
-          this.showEditIssueModalById(issueId);
-          return;
-        }
-
-        const delBtn = e.target.closest('.btn-delete-issue');
-        if (delBtn) {
-          e.preventDefault();
-          e.stopPropagation();
-          const issueId = delBtn.dataset.id;
-          this.deleteIssue(issueId);
-          return;
-        }
-      });
-    },
-
-    showAddIssueModal() {
-      this.openModal('Log Data Quality Issue', `
-        <div class="grid-cols-2">
-          <div class="form-group">
-            <label class="form-label required">Issue Title</label>
-            <input type="text" id="iss-in-title" class="form-control" placeholder="e.g. Inverted timestamp in conversion event">
-          </div>
-          <div class="form-group">
-            <label class="form-label">Severity</label>
-            <select id="iss-in-sev" class="form-control">
-              <option value="Critical">Critical</option>
-              <option value="High" selected>High</option>
-              <option value="Medium">Medium</option>
-              <option value="Low">Low</option>
-            </select>
-          </div>
-        </div>
-        <div class="grid-cols-3">
-          <div class="form-group">
-            <label class="form-label">Owner</label>
-            <input type="text" id="iss-in-owner" class="form-control" placeholder="e.g. Youssef Mansour">
-          </div>
-          <div class="form-group">
-            <label class="form-label">Status</label>
-            <select id="iss-in-status" class="form-control">
-              <option value="Open">Open</option>
-              <option value="In Progress">In Progress</option>
-              <option value="Resolved">Resolved</option>
-              <option value="Closed">Closed</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Deadline</label>
-            <input type="date" id="iss-in-deadline" class="form-control">
-          </div>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Business Impact</label>
-          <textarea id="iss-in-impact" class="form-control" rows="2" placeholder="How does this defect affect reporting or consumers?"></textarea>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Root Cause (5-Whys)</label>
-          <textarea id="iss-in-root" class="form-control" rows="2" placeholder="Underlying technical flaw or process breakdown..."></textarea>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Corrective & Preventive Action (CAPA)</label>
-          <textarea id="iss-in-capa" class="form-control" rows="2" placeholder="Specific technical steps to fix and prevent recurrence..."></textarea>
-        </div>
-      `, [
-        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
-        { label: 'Save Issue', class: 'btn-primary', action: async () => {
-          const title = document.getElementById('iss-in-title').value.trim();
-          if (!title) return alert('Title is required');
-
-          const iss = {
-            id: 'ISS-' + new Date().toISOString().slice(0, 10).replace(/-/g, '') + '-' + Math.floor(10 + Math.random() * 90),
-            title,
-            severity: document.getElementById('iss-in-sev')?.value || 'Medium',
-            status: document.getElementById('iss-in-status')?.value || 'Open',
-            owner: document.getElementById('iss-in-owner')?.value.trim() || '',
-            deadline: document.getElementById('iss-in-deadline')?.value || '',
-            businessImpact: document.getElementById('iss-in-impact')?.value.trim() || '',
-            rootCause: document.getElementById('iss-in-root')?.value.trim() || '',
-            correctiveAction: document.getElementById('iss-in-capa')?.value.trim() || '',
-            createdAt: new Date().toISOString()
-          };
-
-          await this.dbPut('issues', iss);
-          this.issues.unshift(iss);
-          if (this.currentDoc) {
-            this.currentDoc.issues = this.currentDoc.issues || [];
-            this.currentDoc.issues.unshift(iss);
-          }
-          this.closeModal();
-          this.updateSidebarBadges();
-          if (this.currentView === 'editor') {
-            this.updateEditorIssuesTable();
-          } else {
-            const mainContainer = document.getElementById('main-content-view');
-            if (mainContainer && this.currentView === 'issues') {
-              this.renderIssues(mainContainer);
-            } else {
-              this.navigateTo('issues');
-            }
-          }
-          await this.logAudit('Issue Logged', `Logged defect issue ${iss.id}: ${iss.title}`, 'Data Quality Engineer', iss.id);
-          this.showToast('Issue created successfully', 'success');
-        }}
-      ]);
-    },
-
-    showEditIssueModal(iss) {
-      if (!iss) return;
-
-      this.openModal(`Edit Issue: ${iss.id}`, `
-        <div class="grid-cols-2">
-          <div class="form-group">
-            <label class="form-label required">Issue Title</label>
-            <input type="text" id="iss-edit-title" class="form-control" value="${this.escapeHtml(iss.title || '')}" placeholder="e.g. Inverted timestamp in conversion event">
-          </div>
-          <div class="form-group">
-            <label class="form-label">Severity</label>
-            <select id="iss-edit-sev" class="form-control">
-              <option value="Critical" ${iss.severity === 'Critical' ? 'selected' : ''}>Critical</option>
-              <option value="High" ${iss.severity === 'High' ? 'selected' : ''}>High</option>
-              <option value="Medium" ${iss.severity === 'Medium' ? 'selected' : ''}>Medium</option>
-              <option value="Low" ${iss.severity === 'Low' ? 'selected' : ''}>Low</option>
-            </select>
-          </div>
-        </div>
-        <div class="grid-cols-3">
-          <div class="form-group">
-            <label class="form-label">Owner</label>
-            <input type="text" id="iss-edit-owner" class="form-control" value="${this.escapeHtml(iss.owner || '')}" placeholder="e.g. Youssef Mansour">
-          </div>
-          <div class="form-group">
-            <label class="form-label">Status</label>
-            <select id="iss-edit-status" class="form-control">
-              <option value="Open" ${iss.status === 'Open' ? 'selected' : ''}>Open</option>
-              <option value="In Progress" ${iss.status === 'In Progress' ? 'selected' : ''}>In Progress</option>
-              <option value="Resolved" ${iss.status === 'Resolved' ? 'selected' : ''}>Resolved</option>
-              <option value="Closed" ${iss.status === 'Closed' ? 'selected' : ''}>Closed</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label class="form-label">Deadline</label>
-            <input type="date" id="iss-edit-deadline" class="form-control" value="${iss.deadline || ''}">
-          </div>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Business Impact</label>
-          <textarea id="iss-edit-impact" class="form-control" rows="2" placeholder="How does this defect affect reporting or consumers?">${this.escapeHtml(iss.businessImpact || '')}</textarea>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Root Cause (5-Whys)</label>
-          <textarea id="iss-edit-root" class="form-control" rows="2" placeholder="Underlying technical flaw or process breakdown...">${this.escapeHtml(iss.rootCause || '')}</textarea>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Corrective & Preventive Action (CAPA)</label>
-          <textarea id="iss-edit-capa" class="form-control" rows="2" placeholder="Specific technical steps to fix and prevent recurrence...">${this.escapeHtml(iss.correctiveAction || '')}</textarea>
-        </div>
-      `, [
-        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
-        { label: 'Save Changes', class: 'btn-primary', action: async () => {
-          const title = document.getElementById('iss-edit-title')?.value.trim();
-          if (!title) return alert('Title is required');
-
-          iss.title = title;
-          iss.severity = document.getElementById('iss-edit-sev')?.value || 'Medium';
-          iss.status = document.getElementById('iss-edit-status')?.value || 'Open';
-          iss.owner = document.getElementById('iss-edit-owner')?.value.trim() || '';
-          iss.deadline = document.getElementById('iss-edit-deadline')?.value || '';
-          iss.businessImpact = document.getElementById('iss-edit-impact')?.value.trim() || '';
-          iss.rootCause = document.getElementById('iss-edit-root')?.value.trim() || '';
-          iss.correctiveAction = document.getElementById('iss-edit-capa')?.value.trim() || '';
-          iss.updatedAt = new Date().toISOString();
-
-          await this.dbPut('issues', iss);
-
-          // Update in this.issues
-          const idx = (this.issues || []).findIndex(i => String(i.id).trim() === String(iss.id).trim());
-          if (idx !== -1) {
-            this.issues[idx] = iss;
-          } else {
-            this.issues.unshift(iss);
-          }
-
-          // Update in currentDoc if opened
-          if (this.currentDoc && Array.isArray(this.currentDoc.issues)) {
-            const docIssIdx = this.currentDoc.issues.findIndex(i => String(i.id).trim() === String(iss.id).trim());
-            if (docIssIdx !== -1) {
-              this.currentDoc.issues[docIssIdx] = JSON.parse(JSON.stringify(iss));
-            }
-          }
-
-          // Update in any documents
-          for (const doc of (this.documents || [])) {
-            if (Array.isArray(doc.issues)) {
-              const dIdx = doc.issues.findIndex(i => String(i.id).trim() === String(iss.id).trim());
-              if (dIdx !== -1) {
-                doc.issues[dIdx] = JSON.parse(JSON.stringify(iss));
-                await this.dbPut('documents', doc);
-              }
-            }
-          }
-
-          this.closeModal();
-          this.updateSidebarBadges();
-          if (this.currentView === 'editor') {
-            this.updateEditorIssuesTable();
-          } else {
-            const mainContainer = document.getElementById('main-content-view');
-            if (mainContainer && this.currentView === 'issues') {
-              this.renderIssues(mainContainer);
-            } else {
-              this.navigateTo('issues');
-            }
-          }
-          await this.logAudit('Issue Updated', `Updated defect issue ${iss.id}: ${iss.title}`, 'Data Quality Engineer', iss.id);
-          this.showToast(`Issue ${iss.id} updated successfully`, 'success');
-        }}
-      ]);
-    },
-
-    async deleteIssue(issueId) {
-      if (!issueId) return;
-      const iss = this.findIssueById(issueId);
-      const title = iss ? iss.title : issueId;
-      if (!confirm(`Are you sure you want to permanently delete issue "${title}" (${issueId})?`)) {
-        return;
-      }
-
-      await this.dbDelete('issues', issueId);
-      this.issues = (this.issues || []).filter(i => String(i.id).trim() !== String(issueId).trim());
-
-      if (this.currentDoc && Array.isArray(this.currentDoc.issues)) {
-        this.currentDoc.issues = this.currentDoc.issues.filter(i => String(i.id).trim() !== String(issueId).trim());
-      }
-
-      for (const doc of (this.documents || [])) {
-        if (Array.isArray(doc.issues)) {
-          const hadIt = doc.issues.some(i => String(i.id).trim() === String(issueId).trim());
-          if (hadIt) {
-            doc.issues = doc.issues.filter(i => String(i.id).trim() !== String(issueId).trim());
-            await this.dbPut('documents', doc);
-          }
-        }
-      }
-
-      this.updateSidebarBadges();
-      if (this.currentView === 'editor') {
-        this.updateEditorIssuesTable();
-      } else {
-        const mainContainer = document.getElementById('main-content-view');
-        if (mainContainer && this.currentView === 'issues') {
-          this.renderIssues(mainContainer);
-        } else {
-          this.navigateTo('issues');
-        }
-      }
-      await this.logAudit('Issue Deleted', `Deleted defect issue ${issueId}: ${title}`, 'Data Quality Engineer', issueId);
-      this.showToast(`Issue ${issueId} deleted successfully`, 'info');
     },
 
     // ====================================================================
@@ -11122,7 +10061,7 @@ WHERE order_id IS NULL
     async searchFileList(files) {
       const q = document.getElementById('fs-search-query').value;
       if (!q) {
-        alert('Please enter a search query');
+        this.showToast('Please enter a search query', 'error');
         return;
       }
 
@@ -11288,7 +10227,7 @@ WHERE order_id IS NULL
 
     async processPdfFile(file) {
       if (!window.pdfjsLib) {
-        alert('PDF.js library is not loaded');
+        this.showToast('PDF.js library is not loaded', 'error');
         return;
       }
 
@@ -11311,7 +10250,7 @@ WHERE order_id IS NULL
         progressEl.style.display = 'none';
 
         if (!fullText.trim()) {
-          alert('No extractable text found in this PDF (it may be a scanned image). Please use manual entry.');
+          this.showToast('No extractable text found in this PDF (it may be a scanned image). Please use manual entry.', 'error');
           return;
         }
 
@@ -11320,7 +10259,7 @@ WHERE order_id IS NULL
         this.displayPdfMappingReview(extracted);
       } catch (err) {
         progressEl.style.display = 'none';
-        alert('Error parsing PDF: ' + err.message);
+        this.showToast('Error parsing PDF: ' + err.message, 'error');
       }
     },
 
@@ -11646,112 +10585,281 @@ WHERE order_id IS NULL
     // ====================================================================
 
     renderScorecards(container) {
-      if (!this.config.features.qualityScorecards) {
-        container.innerHTML = `<div class="card"><div class="card-body">Quality Scorecards are currently disabled in configuration. Enable them in Settings.</div></div>`;
-        return;
+      container = container || document.getElementById('main-content-view');
+      if (!container) return;
+
+      // Destroy prior Chart.js instances to prevent canvas reuse errors
+      if (Array.isArray(this._analyticsCharts)) {
+        this._analyticsCharts.forEach(ch => {
+          try { ch.destroy(); } catch (_) {}
+        });
+      }
+      this._analyticsCharts = [];
+
+      const docs = Array.isArray(this.documents) ? this.documents : [];
+      const projects = Array.isArray(this.projects) ? this.projects : [];
+      const sqlItems = Array.isArray(this.sqlAssertions) ? this.sqlAssertions : [];
+      const actions = typeof this.collectAllBreakdownActions === 'function' ? this.collectAllBreakdownActions() : [];
+
+      const modeCounts = { spec: 0, breakdown: 0, hybrid: 0 };
+      const statusCounts = {};
+      const tagSet = new Set();
+      const projectCounts = {};
+      const projectNameById = {};
+      projects.forEach(p => {
+        if (p && p.id) {
+          projectNameById[p.id] = p.name || 'Project';
+          projectCounts[p.id] = 0;
+        }
+        if (Array.isArray(p?.tags)) p.tags.forEach(t => { if (t) tagSet.add(String(t).trim()); });
+      });
+
+      const tableUsage = new Map();
+      const addTable = (rawPath, docId) => {
+        const clean = String(rawPath || '').trim();
+        if (!clean) return;
+        const key = clean.toLowerCase();
+        if (!tableUsage.has(key)) tableUsage.set(key, { path: clean, docs: new Set() });
+        tableUsage.get(key).docs.add(docId);
+      };
+
+      docs.forEach(doc => {
+        const mode = (doc.docMode || 'spec').toLowerCase();
+        if (mode === 'breakdown') modeCounts.breakdown++;
+        else if (mode === 'hybrid') modeCounts.hybrid++;
+        else modeCounts.spec++;
+
+        const st = String(doc.status || 'Draft').trim() || 'Draft';
+        statusCounts[st] = (statusCounts[st] || 0) + 1;
+
+        if (Array.isArray(doc.tags)) doc.tags.forEach(t => { if (t) tagSet.add(String(t).trim()); });
+
+        if (doc.projectId && projectCounts[doc.projectId] !== undefined) projectCounts[doc.projectId]++;
+        else projectCounts['__unassigned__'] = (projectCounts['__unassigned__'] || 0) + 1;
+
+        if (Array.isArray(doc.sources)) {
+          doc.sources.forEach(s => {
+            if (typeof s === 'string') addTable(s, doc.id);
+            else if (s) {
+              const p = s.fullPath || [s.catalog || s.database, s.schema, s.table].filter(Boolean).join('.');
+              addTable(p, doc.id);
+            }
+          });
+        }
+        if (doc.source) {
+          const s = doc.source;
+          if (typeof s === 'string') addTable(s, doc.id);
+          else {
+            const p = s.fullPath || [s.catalog || s.database, s.schema, s.table].filter(Boolean).join('.');
+            addTable(p, doc.id);
+          }
+        }
+        if (Array.isArray(doc.breakdown?.technicalContext?.tables)) {
+          doc.breakdown.technicalContext.tables.forEach(t => {
+            if (typeof t === 'string') addTable(t, doc.id);
+            else if (t) {
+              const p = t.fullPath || [t.catalog || t.database, t.schema, t.table].filter(Boolean).join('.');
+              addTable(p, doc.id);
+            }
+          });
+        }
+      });
+
+      const scheduledActions = actions.filter(a => a.dateInfo && a.dateInfo.bucket !== 'unscheduled').length;
+      const overdueActions = actions.filter(a => a.dateInfo && a.dateInfo.bucket === 'overdue').length;
+
+      const topTables = Array.from(tableUsage.values())
+        .map(entry => ({ path: entry.path, count: entry.docs.size }))
+        .sort((a, b) => b.count - a.count || a.path.localeCompare(b.path))
+        .slice(0, 10);
+
+      const ownerMap = new Map();
+      const actionTypeMap = new Map();
+      actions.forEach(a => {
+        const owner = a.owner || 'Unassigned';
+        if (!ownerMap.has(owner)) ownerMap.set(owner, { owner, total: 0, scheduled: 0, overdue: 0 });
+        const rec = ownerMap.get(owner);
+        rec.total++;
+        if (a.dateInfo && a.dateInfo.bucket !== 'unscheduled') rec.scheduled++;
+        if (a.dateInfo && a.dateInfo.bucket === 'overdue') rec.overdue++;
+
+        if (a.actionType) {
+          actionTypeMap.set(a.actionType, (actionTypeMap.get(a.actionType) || 0) + 1);
+        }
+      });
+      const topOwners = Array.from(ownerMap.values()).sort((a, b) => b.total - a.total || a.owner.localeCompare(b.owner)).slice(0, 8);
+      const topTypes = Array.from(actionTypeMap.entries()).sort((a, b) => b[1] - a[1]).slice(0, 10);
+
+      const projectLabels = [];
+      const projectData = [];
+      projects.forEach(p => {
+        projectLabels.push(p.name || 'Project');
+        projectData.push(projectCounts[p.id] || 0);
+      });
+      if ((projectCounts['__unassigned__'] || 0) > 0 || projectLabels.length === 0) {
+        projectLabels.push('Unassigned');
+        projectData.push(projectCounts['__unassigned__'] || 0);
       }
 
-      const totalRules = this.rules.length;
-      const totalExecs = this.executions.length;
-      const passedExecs = this.executions.filter(e => e.status === 'PASSED').length;
-      const failedExecs = this.executions.filter(e => e.status === 'FAILED').length;
-      const passRate = totalExecs > 0 ? ((passedExecs / totalExecs) * 100).toFixed(1) : '100.0';
-
       container.innerHTML = `
-        <div class="grid-cols-4" style="margin-bottom: 24px;">
+        <div class="grid-cols-4" style="margin-bottom: 20px;">
           <div class="metric-tile">
-            <div class="metric-icon-box" style="background: rgba(31,78,121,0.1); color: var(--primary-color);">🛡️</div>
+            <div class="metric-icon-box" style="background: rgba(91,92,230,0.12); color: var(--primary-color);">📄</div>
             <div>
-              <div class="metric-value">${totalRules}</div>
-              <div class="metric-label">Total Documented Rules</div>
+              <div class="metric-value">${docs.length}</div>
+              <div class="metric-label">Total Documents</div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${modeCounts.spec} Spec · ${modeCounts.breakdown} Breakdown · ${modeCounts.hybrid} Hybrid</div>
             </div>
           </div>
           <div class="metric-tile">
-            <div class="metric-icon-box" style="background: rgba(16,185,129,0.1); color: var(--status-passed);">✅</div>
+            <div class="metric-icon-box" style="background: rgba(16,185,129,0.12); color: var(--status-passed);">📁</div>
             <div>
-              <div class="metric-value">${passRate}%</div>
-              <div class="metric-label">Aggregate Pass Rate</div>
+              <div class="metric-value">${projects.length}</div>
+              <div class="metric-label">Projects</div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${tagSet.size} unique tag(s)</div>
             </div>
           </div>
           <div class="metric-tile">
-            <div class="metric-icon-box" style="background: rgba(239,68,68,0.1); color: var(--status-failed);">❌</div>
-            <div>
-              <div class="metric-value">${failedExecs}</div>
-              <div class="metric-label">Failed Runs</div>
+            <div class="metric-icon-box" style="background: rgba(245,158,11,0.14); color: #d97706;">📅</div>
+            <div style="flex:1;">
+              <div class="metric-value">${actions.length}</div>
+              <div class="metric-label">Breakdown Actions</div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px; display: flex; align-items: center; justify-content: space-between; gap: 6px;">
+                <span>${scheduledActions} scheduled${overdueActions > 0 ? ` · <strong style="color:#dc2626;">${overdueActions} overdue</strong>` : ''}</span>
+              </div>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-analytics-open-actions" style="margin-top:6px;padding:2px 8px;font-size:11px;">Open Tracker →</button>
             </div>
           </div>
           <div class="metric-tile">
-            <div class="metric-icon-box" style="background: rgba(68,114,196,0.1); color: var(--secondary-color);">⏱️</div>
+            <div class="metric-icon-box" style="background: rgba(14,165,233,0.12); color: #0284c7;">🗄️</div>
             <div>
-              <div class="metric-value">${totalExecs}</div>
-              <div class="metric-label">Logged Executions</div>
+              <div class="metric-value">${tableUsage.size}</div>
+              <div class="metric-label">Referenced Tables</div>
+              <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">${sqlItems.length} saved SQL quer${sqlItems.length === 1 ? 'y' : 'ies'}</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="grid-cols-2" style="margin-bottom: 20px;">
+          <div class="card">
+            <div class="card-header" style="justify-content:space-between;">
+              <span class="card-title">Documents by Type / Mode</span>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                ${Object.entries(statusCounts).map(([st, cnt]) => `<span class="badge badge-neutral" style="font-size:10.5px;">${this.escapeHtml(st)}: ${cnt}</span>`).join('')}
+              </div>
+            </div>
+            <div class="card-body" style="height: 290px; display: flex; align-items: center; justify-content: center;">
+              ${docs.length === 0 ? '<div style="color:var(--text-muted);font-size:0.9rem;">No documents yet. Create one in Document Studio to see analytics.</div>' : '<canvas id="chart-docs-mode"></canvas>'}
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-header"><span class="card-title">Documents by Project</span></div>
+            <div class="card-body" style="height: 290px; display: flex; align-items: center; justify-content: center;">
+              ${docs.length === 0 ? '<div style="color:var(--text-muted);font-size:0.9rem;">No documents assigned to projects yet.</div>' : '<canvas id="chart-docs-project"></canvas>'}
             </div>
           </div>
         </div>
 
         <div class="grid-cols-2">
-          <!-- Doughnut Pass / Fail -->
           <div class="card">
-            <div class="card-header"><span class="card-title">Execution Status Breakdown</span></div>
-            <div class="card-body" style="height: 300px; display: flex; align-items: center; justify-content: center;">
-              <canvas id="chart-pass-fail"></canvas>
+            <div class="card-header" style="justify-content:space-between;">
+              <span class="card-title">Top Referenced Tables</span>
+              <span style="font-size:11px;color:var(--text-muted);">Click a table to run Impact Search</span>
+            </div>
+            <div class="card-body">
+              ${topTables.length === 0 ? '<div style="color:var(--text-muted);font-size:0.88rem;">No table paths referenced yet. Add Target Table Paths inside any document or breakdown.</div>' : `
+                <div class="analytics-rank-list">
+                  ${topTables.map(t => `
+                    <div class="analytics-rank-row">
+                      <button type="button" class="analytics-table-btn" data-table-path="${this.escapeHtml(t.path)}">${this.escapeHtml(t.path)}</button>
+                      <span class="badge badge-info">${t.count} doc${t.count === 1 ? '' : 's'}</span>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
             </div>
           </div>
 
-          <!-- Dimensions Bar Chart -->
           <div class="card">
-            <div class="card-header"><span class="card-title">Rules by Quality Dimension</span></div>
-            <div class="card-body" style="height: 300px; display: flex; align-items: center; justify-content: center;">
-              <canvas id="chart-dimensions"></canvas>
+            <div class="card-header" style="justify-content:space-between;">
+              <span class="card-title">Breakdown Workload by Owner &amp; Action Type</span>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-analytics-workload-tracker">Open Action Tracker</button>
+            </div>
+            <div class="card-body">
+              ${topOwners.length === 0 ? '<div style="color:var(--text-muted);font-size:0.88rem;">No breakdown items logged yet.</div>' : `
+                <div class="analytics-rank-list" style="margin-bottom:14px;">
+                  ${topOwners.map(o => `
+                    <div class="analytics-rank-row">
+                      <span style="font-weight:700;font-size:0.86rem;">${this.escapeHtml(o.owner)}</span>
+                      <div style="display:flex;gap:6px;align-items:center;">
+                        <span class="badge badge-neutral">${o.total} item${o.total === 1 ? '' : 's'}</span>
+                        <span class="badge badge-info">${o.scheduled} dated</span>
+                        ${o.overdue > 0 ? `<span class="badge" style="background:rgba(239,68,68,0.14);color:#dc2626;">${o.overdue} overdue</span>` : ''}
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+              ${topTypes.length > 0 ? `
+                <div style="border-top:1px solid var(--surface-border);padding-top:12px;">
+                  <div style="font-size:0.75rem;font-weight:700;text-transform:uppercase;color:var(--text-muted);margin-bottom:8px;">Top Action Types</div>
+                  <div style="display:flex;flex-wrap:wrap;gap:6px;">
+                    ${topTypes.map(([t, cnt]) => `<span class="badge badge-info">${this.escapeHtml(t)}: <strong>${cnt}</strong></span>`).join('')}
+                  </div>
+                </div>
+              ` : ''}
             </div>
           </div>
         </div>
       `;
 
-      if (window.Chart) {
-        // Doughnut Chart
-        const ctxDoughnut = document.getElementById('chart-pass-fail');
-        new Chart(ctxDoughnut, {
-          type: 'doughnut',
-          data: {
-            labels: ['Passed', 'Failed', 'Warning/Other'],
-            datasets: [{
-              data: [passedExecs, failedExecs, Math.max(0, totalExecs - passedExecs - failedExecs)],
-              backgroundColor: ['#10B981', '#EF4444', '#F59E0B']
-            }]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false
-          }
+      container.querySelector('#btn-analytics-open-actions')?.addEventListener('click', () => this.navigateTo('action-tracker'));
+      container.querySelector('#btn-analytics-workload-tracker')?.addEventListener('click', () => this.navigateTo('action-tracker'));
+      container.querySelectorAll('.analytics-table-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const tablePath = btn.dataset.tablePath || '';
+          if (typeof this.openTableImpactModal === 'function') this.openTableImpactModal(tablePath);
+          else if (typeof this.openDeepSearchModal === 'function') this.openDeepSearchModal(tablePath);
         });
+      });
 
-        // Dimensions count
-        const dimCounts = {};
-        this.rules.forEach(r => {
-          const d = r.dimension || 'Other';
-          dimCounts[d] = (dimCounts[d] || 0) + 1;
-        });
+      if (window.Chart && docs.length > 0) {
+        const ctxMode = document.getElementById('chart-docs-mode');
+        if (ctxMode) {
+          this._analyticsCharts.push(new Chart(ctxMode, {
+            type: 'doughnut',
+            data: {
+              labels: ['Spec', 'Breakdown', 'Hybrid'],
+              datasets: [{
+                data: [modeCounts.spec, modeCounts.breakdown, modeCounts.hybrid],
+                backgroundColor: ['#5B5CE6', '#0EA5E9', '#10B981']
+              }]
+            },
+            options: { responsive: true, maintainAspectRatio: false }
+          }));
+        }
 
-        const ctxBar = document.getElementById('chart-dimensions');
-        new Chart(ctxBar, {
-          type: 'bar',
-          data: {
-            labels: Object.keys(dimCounts),
-            datasets: [{
-              label: 'Rule Count',
-              data: Object.values(dimCounts),
-              backgroundColor: this.config.branding.secondaryColor || '#4472C4'
-            }]
-          },
-          options: {
-            responsive: true,
-            maintainAspectRatio: false,
-            scales: {
-              y: { beginAtZero: true }
+        const ctxProj = document.getElementById('chart-docs-project');
+        if (ctxProj) {
+          this._analyticsCharts.push(new Chart(ctxProj, {
+            type: 'bar',
+            data: {
+              labels: projectLabels,
+              datasets: [{
+                label: 'Documents',
+                data: projectData,
+                backgroundColor: this.config?.pdfBranding?.accentColor || '#5B5CE6',
+                borderRadius: 6
+              }]
+            },
+            options: {
+              responsive: true,
+              maintainAspectRatio: false,
+              scales: { y: { beginAtZero: true, ticks: { precision: 0 } } }
             }
-          }
-        });
+          }));
+        }
       }
     },
 
@@ -11937,101 +11045,99 @@ WHERE order_id IS NULL
           name: 'Data Quality Engineering',
           roleTitle: 'Data Quality Engineer / Data Steward',
           editionTag: 'Data Quality Edition',
-          themeColor: '#00A6A6',
+          themeColor: '#5B5CE6',
           badgeClass: 'badge-info',
-          mission: 'Guarantees reliable, trustworthy, and audit-compliant data assets. Codifies technical assertions, SLA thresholds, anomaly triage runbooks, and enterprise quality scorecards across lakehouse and warehouse storage layers.',
+          mission: 'Standardizes quality specifications, target table documentation, multi-dialect SQL checks, interactive lineage diagrams, structured remediation breakdowns, and executive sign-off PDFs — 100% offline.',
           workflowSteps: [
             {
               step: '01',
-              phase: 'Phase 1: Initiation & Scoping',
-              title: 'Initialize Specification & Classify Severity',
+              phase: 'Phase 1: Document Studio Setup',
+              title: 'Choose Spec, Breakdown, or Hybrid Mode',
               icon: '📋',
-              location: 'Editor -> Tab 1 (Metadata)',
+              location: 'Document Studio -> Details & Metadata',
               actionTarget: 'editor',
-              actionLabel: '✏️ Open Document Editor',
+              actionLabel: '✨ Open Document Studio',
               items: [
-                'Click <strong>New Document</strong> or select a pre-configured template from <strong>Templates</strong>.',
-                'Select your Subtype: choose <strong>Model Validation</strong> (for dbt transformation models) or <strong>Table Validation</strong> (for physical Iceberg/Snowflake tables).',
-                'Specify the <strong>Business Domain</strong> (e.g. <em>Checkout & Billing</em>), target delivery SLA, and primary data owner.',
-                'Assign the <strong>Severity Tier</strong> (<em>Tier-1 Critical</em>, <em>High</em>, <em>Medium</em>, <em>Low</em>) to define escalation priority.',
-                'Attach your author name and email in the attribution block to sign off on compliance.'
+                'Start from a profile-ordered template on the <strong>Dashboard</strong> or create a blank <strong>Spec</strong>, <strong>Breakdown</strong>, or <strong>Hybrid</strong> document.',
+                'Fill title, owner, reviewer, business domain, status, and tags — assign the document to a <strong>Project</strong> folder for clean grouping.',
+                'Toggle the Dashboard Inspector panel whenever you need quick-launch configuration (closed by default for a clean canvas).'
               ],
-              tip: 'Non-blocking guidance allows you to save drafts and publish work immediately without administrative lockout.'
+              tip: 'Save any finished document as a Custom Template to reuse its structure from the Dashboard template grid.'
             },
             {
               step: '02',
-              phase: 'Phase 2: Lineage & Schema',
-              title: 'Map System Lineage & Column Grain',
+              phase: 'Phase 2: Multi-Table Sources & Lineage',
+              title: 'Add Target Table Paths & Explore Lineage DAG',
               icon: '🗺️',
-              location: 'Editor -> Tab 2 (Source Mappings)',
+              location: 'Document Studio -> Data Sources',
               actionTarget: 'editor',
-              actionLabel: '📋 Go to Source Mappings',
+              actionLabel: '🗄️ Open Data Sources',
               items: [
-                'Specify the upstream source system, catalog name (e.g. <code>iceberg_prod.analytics</code>), and schema.',
-                'Click <strong>Quick Paste Columns</strong> to ingest 50+ column names from SQL DDL, <code>DESCRIBE</code> output, or Excel in 1 click.',
-                'Map Source-to-Target column transformations, noting CASE expressions, cast logic, and composite primary key uniqueness grains.'
+                'Click <strong>+ Add Table Path</strong> to record one or more full paths (e.g. <code>hive.raw.orders</code> or <code>iceberg.prod.customers</code>).',
+                'Dotted paths are automatically parsed into catalog, schema, and table tokens for search and lineage.',
+                'Open the interactive <strong>Table Lineage DAG</strong> to inspect upstream/downstream relationships, zoom, export SVG, or jump to <strong>Table Impact Search</strong>.'
               ],
-              tip: 'Documenting column transformation lineage here provides an unambiguous blueprint for data pipeline engineers.'
+              tip: 'Click any table path pill to instantly see every document, breakdown, and SQL query referencing that table.'
             },
             {
               step: '03',
-              phase: 'Phase 3: Technical Assertions',
-              title: 'Author Multi-Dialect SQL Assertion Queries',
+              phase: 'Phase 3: SQL Workbench & Linter',
+              title: 'Author, Extract, Lint & Diff SQL Checks',
               icon: '💾',
-              location: 'Editor -> Tab 3 (SQL Workbench)',
+              location: 'Document Studio -> SQL / SQL Library',
               actionTarget: 'sql-library',
               actionLabel: '💾 Open SQL Library',
               items: [
-                'Write or paste technical verification queries in <strong>Trino, Snowflake, PostgreSQL, MySQL, SQL Server, or ANSI SQL</strong>.',
-                'Benefit from line numbering, dialect syntax tags, query search, and 1-click clipboard copy.',
-                'Save reusable assertions into the <strong>SQL Library</strong> to share standard queries across the engineering team.'
+                'Write multi-dialect SQL queries (Trino, Snowflake, BigQuery, Databricks, PostgreSQL, SQL Server, MySQL).',
+                'Use the <strong>SQL Table Auto-Extractor</strong> to strip comments/strings, skip CTEs, and sync discovered tables back to Data Sources.',
+                'Run the built-in <strong>Formatter & Dialect Linter</strong>, compare revisions with <strong>Side-by-Side LCS SQL Diff</strong>, and store reusable queries in the <strong>SQL Library</strong>.'
               ],
-              tip: 'Ensure dialect is accurately tagged so query syntax and formatting render cleanly in PDF audit reports.'
+              tip: 'The SQL Library stays pinned in the SQL & Queries sidebar section for quick reuse across every project.'
             },
             {
               step: '04',
-              phase: 'Phase 4: Dimension Thresholds',
-              title: 'Configure 12 Quality Dimensions & Tolerances',
-              icon: '🛡️',
-              location: 'Editor -> Tab 4 (Validation Rules)',
-              actionTarget: 'rules',
-              actionLabel: '🛡️ View Rules Catalog',
+              phase: 'Phase 4: Breakdown & Timeline',
+              title: 'Track Checklists, Owners & Target Dates',
+              icon: '🧩',
+              location: 'Document Studio -> Breakdown Tab',
+              actionTarget: 'action-tracker',
+              actionLabel: '📅 Open Action Tracker',
               items: [
-                'Catalog rules across the 12 standard dimensions: <em>Completeness, Uniqueness, Validity, Accuracy, Consistency, Timeliness, Referential Integrity, Reconciliation, Schema Validation, Business Rules, Duplicate Detection, and Freshness</em>.',
-                'Define operators (<code>= 0</code>, <code>< 0.1%</code>, <code>BETWEEN</code>) and expected result thresholds.',
-                'Export or import rules directly via CSV/Excel with built-in formula injection sanitization.'
+                'Add hierarchical checklist items and sub-items with <code>owner</code>, <code>actionType</code>, and <code>actionDate</code>.',
+                'Switch between <strong>Tree</strong>, <strong>Table</strong>, and <strong>Visual Timeline / Gantt Roadmap</strong> views (group by Hierarchy, Owner, or Action Type).',
+                'Manage every upcoming or overdue item across all documents from the <strong>Cross-Document Action Tracker</strong>.'
               ],
-              tip: 'Categorizing checks into the 12 dimensions feeds live dimension breakdown charts on the Executive Dashboard.'
+              tip: 'Structure Analytics inside Breakdown is optional and OFF by default — toggle it on whenever you want rollup charts.'
             },
             {
               step: '05',
-              phase: 'Phase 5: Execution Auditing',
-              title: 'Audit Test Executions & Track Defect Drift',
-              icon: '⏱️',
-              location: 'Editor -> Tab 5 (Executions) / Test Executions',
-              actionTarget: 'executions',
-              actionLabel: '⏱️ View Test Executions',
+              phase: 'Phase 5: Rich Notes, Preview & Review',
+              title: 'Document Findings & Present to Stakeholders',
+              icon: '📽️',
+              location: 'Document Studio -> Notes / Present',
+              actionTarget: 'scorecards',
+              actionLabel: '📊 Open Analytics',
               items: [
-                'Log automated or manual test runs across environments: <strong>PROD, UAT, QA, DEV</strong>.',
-                'Record execution timestamp, processed record volume, defect count, defect percentage, and pass/fail status.',
-                'Attach verified execution evidence and inspect pass rate trends on the <strong>Quality Scorecards</strong> dashboard.'
+                'Use the sanitized <strong>Rich Text Notes</strong> section (always the final tab) to capture findings, caveats, and sign-off context.',
+                'Toggle <strong>Split-Screen Live Preview</strong> to see formatted A4 output side-by-side while editing.',
+                'Launch <strong>Presentation Mode</strong> for a full-screen slide walkthrough with keyboard navigation and dark/light slide themes.'
               ],
-              tip: 'Execution logs automatically feed off-screen Chart.js trend charts embedded directly in executive PDF audit reports.'
+              tip: 'Press Ctrl+Shift+F anytime to run Deep Full-Text & Regex Search across SQL, Notes, Tables, Breakdowns, and Projects.'
             },
             {
               step: '06',
-              phase: 'Phase 6: Incident Remediation & Certification',
-              title: 'Triage CAPA Issues & Certify PDF Sign-Off',
-              icon: '📜',
-              location: 'Editor -> Tab 6 (Issues) / Topbar -> Export PDF',
-              actionTarget: 'issues',
-              actionLabel: '⚠️ View Issues & CAPA',
+              phase: 'Phase 6: Branded Export & Backup',
+              title: 'Export Editable PDF, Smart Packs & .dqpack v3.0',
+              icon: '📦',
+              location: 'Header -> Export / Settings -> PDF Studio',
+              actionTarget: 'settings',
+              actionLabel: '⚙️ PDF Branding Studio',
               items: [
-                'For failing thresholds, initiate an Issue with <strong>5-Whys root-cause analysis</strong>, corrective actions (CAPA), target SLA dates, and remediation owners.',
-                'Click <strong>Export PDF</strong> in the editor header to generate an audit-ready, multi-page compliance report with embedded scorecard charts and formal digital sign-off blocks.',
-                'Click <strong>Backup</strong> or export single-file <code>.dldoc</code> to version control your specifications in Git.'
+                'Customize cover layout, accent color, watermark, header/footer, and logo in the <strong>Custom PDF Branding & Cover Theme Studio</strong>.',
+                'Export lossless editable PDFs (<code>DQD_DOC_V2:</code> metadata) or use <strong>Smart Export Pack</strong> for Notion Markdown, Confluence Wiki, Word (<code>.docx</code>), and HTML.',
+                'Export single projects (<code>.dqproj.json</code> / <code>.zip</code>) or full workspace backups (<code>.dqpack</code> v3.0 / JSON v2.0).'
               ],
-              tip: 'Commit .dldoc files directly into your Git repository alongside your dbt models for version-controlled quality history.'
+              tip: 'Re-importing any exported PDF restores every section, table path, SQL snippet, note, and breakdown item losslessly.'
             }
           ]
         },
@@ -12043,99 +11149,97 @@ WHERE order_id IS NULL
           editionTag: 'Analytics Edition',
           themeColor: '#4472C4',
           badgeClass: 'badge-primary',
-          mission: 'Eliminates metric ambiguity, prevents "KPI drift", and aligns analytics outputs with executive decision makers. Standardizes metric formulas, cohort study criteria, A/B experimentation briefs, and dashboard deep links.',
+          mission: 'Eliminates metric ambiguity and streamlines analytical briefs, cohort studies, executive summaries, SQL benchmarking, and stakeholder presentation decks — all in one offline workspace.',
           workflowSteps: [
             {
               step: '01',
-              phase: 'Phase 1: Metric & Stakeholder Scope',
-              title: 'Define Analytical Brief & Align with OKRs',
+              phase: 'Phase 1: Brief & Project Grouping',
+              title: 'Create Analytics Report & Organize in Projects',
               icon: '📊',
-              location: 'Editor -> Tab 1 (Metadata)',
-              actionTarget: 'editor',
-              actionLabel: '✏️ Open Document Editor',
+              location: 'Dashboard / Projects',
+              actionTarget: 'projects',
+              actionLabel: '📁 Open Projects',
               items: [
-                'Select Subtype: <strong>Metric & KPI Definition</strong>, <strong>Ad-Hoc Analysis Brief</strong>, <strong>Cohort & Funnel Study</strong>, or <strong>A/B Test Evaluation</strong>.',
-                'Specify the target stakeholder and decision maker (e.g. <em>VP of Product</em>, <em>Chief Marketing Officer</em>, <em>Growth Tribe Lead</em>).',
-                'Link the specification directly to company OKRs (e.g. <em>Q4 OKR 2.1: Increase 30-Day Subscriber Retention to 48%</em>).',
-                'Set time horizons (e.g. <em>Trailing 12 Months - T12M</em>) and date granularity (<em>Daily / Weekly / Monthly grain</em>).'
+                'With the <strong>Data Analysis</strong> profile active, Analytics templates automatically surface first on the Dashboard.',
+                'Create a new <strong>Spec</strong>, <strong>Breakdown</strong>, or <strong>Hybrid</strong> brief and assign it to a Project folder with tags and Pin status.',
+                'Record stakeholder owner, business domain, target review date, and executive scope.'
               ],
-              tip: 'Directly aligning documents to strategic company OKRs guarantees executive visibility and adoption.'
+              tip: 'Use Selective Project Export (.dqproj.json / .zip) to hand off a complete set of related reports to stakeholders.'
             },
             {
               step: '02',
-              phase: 'Phase 2: Formula & Dimension Cuts',
-              title: 'Codify Certified Metric Formula & Dimension Slices',
-              icon: '🧮',
-              location: 'Editor -> Tab 1 (Attributes) & Tab 2 (Mappings)',
+              phase: 'Phase 2: Source Table Documentation',
+              title: 'Capture Multi-Table Paths & Impact Links',
+              icon: '🗄️',
+              location: 'Document Studio -> Data Sources',
               actionTarget: 'editor',
-              actionLabel: '📋 Go to Source Mappings',
+              actionLabel: '✨ Open Document Studio',
               items: [
-                'Document the certified calculation formula: e.g. <code>SUM(net_revenue) / NULLIF(COUNT(DISTINCT active_users), 0)</code>.',
-                'Specify dimension slice hierarchies (e.g. <em>Region > Country > City</em>, <em>Platform > App Version > Device Tier</em>).',
-                'Paste deep-links to live BI dashboards (Looker, Tableau, PowerBI) for instant stakeholder cross-referencing.',
-                'Record baseline historical benchmarks (e.g. <em>+14.2% MoM vs Q3 baseline</em>) and data freshness SLAs (e.g. <em>daily refresh by 07:00 UTC</em>).'
+                'Add every warehouse table feeding the analysis using the multi-row <strong>Target Table Path</strong> builder.',
+                'Visualize table relationships in the interactive <strong>Table Lineage DAG</strong> (exportable as SVG or embedded in PDF).',
+                'Click any table pill to verify which other briefs or dashboards depend on the same dataset.'
               ],
-              tip: 'Codifying exact formulas prevents conflicting KPI calculations across Marketing, Finance, and Product teams.'
+              tip: 'Paste a full SQL query and run Table Auto-Extractor to populate Data Sources automatically.'
             },
             {
               step: '03',
-              phase: 'Phase 3: Statistical Rigor & Funnels',
-              title: 'Document Cohort Inception & A/B Statistical Criteria',
-              icon: '🧪',
-              location: 'Editor -> Tab 1 (Specialized Attributes)',
-              actionTarget: 'templates',
-              actionLabel: '📋 Browse Templates',
-              items: [
-                'For A/B Experimentation: document traffic splits (e.g. <em>50/50 Control vs Variant B</em>), minimum sample size (<em>25,000 users/arm</em>), statistical significance (<code>p < 0.01</code>), and 95% confidence intervals.',
-                'For Cohorts & Funnels: define milestone steps (<em>Landing -> Signup -> Workspace Created -> Paid Checkout</em>), inception criteria (<em>first purchase within 7 days</em>), and drop-off tolerances.',
-                'Document outlier filtering rules (e.g. <em>filter internal QA accounts and orders > $50,000</em>).'
-              ],
-              tip: 'Documenting data biases and analytical caveats upfront (e.g. iOS ATT opt-out modeling) builds deep trust with leadership.'
-            },
-            {
-              step: '04',
-              phase: 'Phase 4: SQL Benchmarking',
-              title: 'Author Analytical Benchmarking Queries',
+              phase: 'Phase 3: Analytical SQL & Comparison',
+              title: 'Benchmark Queries & Diff Revisions',
               icon: '💾',
-              location: 'Editor -> Tab 3 (SQL Workbench)',
+              location: 'Document Studio -> SQL / SQL Library',
               actionTarget: 'sql-library',
               actionLabel: '💾 Open SQL Library',
               items: [
-                'Author verification queries in Trino or ANSI SQL that cross-check warehouse facts against dashboard aggregate totals.',
-                'Confirm underlying data freshness SLAs and metric calculation accuracy before executive presentations.',
-                'Save reusable cohort, retention, and funnel queries directly to the global <strong>SQL Library</strong>.'
+                'Store validated cohort, funnel, and KPI queries inside the document and promote reusable templates to the <strong>SQL Library</strong>.',
+                'Run the <strong>SQL Formatter & Dialect Linter</strong> to ensure clean, dialect-compliant queries before sharing.',
+                'Use <strong>Side-by-Side LCS SQL Diff</strong> to compare metric query revisions and spot logic changes instantly.'
               ],
-              tip: 'Use the query line numbering and 1-click copy feature to paste queries directly into your BI semantic layer.'
+              tip: 'Use Deep Regex Search (Ctrl+Shift+F) to locate any metric formula or SQL snippet across your entire workspace.'
+            },
+            {
+              step: '04',
+              phase: 'Phase 4: Action Plan & Roadmap',
+              title: 'Break Down Follow-Ups & Deadlines',
+              icon: '📅',
+              location: 'Document Studio -> Breakdown Tab',
+              actionTarget: 'action-tracker',
+              actionLabel: '📅 Open Action Tracker',
+              items: [
+                'Attach follow-up recommendations and dashboard tasks as hierarchical breakdown items with owners and dates.',
+                'Switch to the <strong>Visual Timeline / Gantt Roadmap</strong> view grouped by Owner or Action Type.',
+                'Monitor due-this-week and overdue follow-ups inside the <strong>Cross-Document Action Tracker</strong>.'
+              ],
+              tip: 'You can edit target action dates inline in the Action Tracker without even opening each document.'
             },
             {
               step: '05',
-              phase: 'Phase 5: Actionable Insights',
-              title: 'Synthesize Strategic Recommendations & Takeaways',
-              icon: '💡',
-              location: 'Editor -> Tab 4 (Validation Rules & Actions)',
-              actionTarget: 'documents',
-              actionLabel: '📑 Browse Documents',
+              phase: 'Phase 5: Narrative Notes & Walkthrough',
+              title: 'Author Executive Notes & Present Live',
+              icon: '📽️',
+              location: 'Document Studio -> Notes / Presentation Mode',
+              actionTarget: 'scorecards',
+              actionLabel: '📊 Open Analytics',
               items: [
-                'Lead with concrete business recommendations: e.g. <em>allocate +15% ad-spend to Tier-1 organic mobile cohorts</em>.',
-                'Summarize exploratory findings, observed user behavioral drop-offs, and revenue upside.',
-                'Record analytical assumptions and model limitations clearly in the caveats field.'
+                'Summarize key takeaways, caveats, and recommendations in the formatted <strong>Notes</strong> rich text editor.',
+                'Preview live A4 layout in <strong>Split-Screen Preview</strong> while refining wording and tables.',
+                'Launch <strong>Presentation Mode</strong> for crisp stakeholder review meetings with keyboard slide navigation.'
               ],
-              tip: 'Executive stakeholders prioritize the "so what?"—always lead with clear business recommendations.'
+              tip: 'Presentation Mode includes a dark/light slide toggle and one-click SQL copy during live demos.'
             },
             {
               step: '06',
-              phase: 'Phase 6: Executive PDF Delivery',
-              title: 'Export Executive Insights Brief & Portable Archive',
-              icon: '📄',
-              location: 'Editor Header -> Export PDF / Settings',
-              actionTarget: 'dashboard',
-              actionLabel: '📊 Go to Dashboard',
+              phase: 'Phase 6: Multi-Format Delivery',
+              title: 'Export Branded PDF, Notion, Confluence or Word',
+              icon: '📦',
+              location: 'Header -> Smart Export / PDF Studio',
+              actionTarget: 'settings',
+              actionLabel: '⚙️ PDF Branding Studio',
               items: [
-                'Click <strong>Export PDF</strong> to generate a high-resolution, executive-ready analytical brief with formatted tables, visual KPI scorecards, and author contact cards.',
-                'Export as single-file <code>.dldoc</code> to preserve calculations and lineage permanently.',
-                'Share the document with leadership or archive it alongside your Git repository.'
+                'Generate styled vector PDFs branded with your cover layout, accent palette, watermark, and logo.',
+                'Use <strong>Smart Export Pack</strong> to generate Notion Markdown (with Mermaid), Confluence Wiki markup, Word <code>.docx</code>, or standalone HTML.',
+                'Track total documents, top referenced tables, and project coverage in <strong>Workspace Analytics</strong>.'
               ],
-              tip: 'The PDF layout is optimized for high-resolution printing and formal C-level executive review.'
+              tip: 'Exported Notion Markdown automatically preserves collapsible <details> sections and Mermaid lineage diagrams.'
             }
           ]
         },
@@ -12147,98 +11251,97 @@ WHERE order_id IS NULL
           editionTag: 'DataOps Edition',
           themeColor: '#EA580C',
           badgeClass: 'badge-warning',
-          mission: 'Documents robust orchestration pipelines, streaming CDC feeds, lakehouse table architectures (Iceberg/Delta), compute sizing, and disaster recovery runbooks. Bridges infrastructure, data contracts, and production SLAs.',
+          mission: 'Documents pipelines, lakehouse tables, migrations, WBS execution plans, lineage DAGs, SQL diffs, and operational runbooks with lossless PDF round-trips.',
           workflowSteps: [
             {
               step: '01',
-              phase: 'Phase 1: Pipeline Specification',
-              title: 'Define Pipeline Subtype & Orchestration Specs',
-              icon: '⚡',
-              location: 'Editor -> Tab 1 (Metadata)',
+              phase: 'Phase 1: Breakdown-First Planning',
+              title: 'Launch Modular Breakdown or Hybrid Spec',
+              icon: '🧩',
+              location: 'Document Studio -> Breakdown Mode',
               actionTarget: 'editor',
-              actionLabel: '✏️ Open Document Editor',
+              actionLabel: '✨ Open Document Studio',
               items: [
-                'Select Subtype: <strong>Batch ETL/ELT Pipeline</strong>, <strong>CDC & Ingestion Feed</strong>, <strong>Lakehouse Table Architecture</strong>, or <strong>Backfill & Recovery</strong>.',
-                'Specify the Airflow DAG ID (e.g. <code>dag_orders_silver_hourly.task_transform_iceberg</code>), execution engine (<em>Spark 3.5 on EMR / Trino / dbt-core</em>), and cron cadence (<code>0 */2 * * *</code>).',
-                'Document delivery SLAs (e.g. <em>06:00 UTC with max job duration 45 mins</em>) and PagerDuty escalation channels (<code>#dataops-alerts</code>).',
-                'Define data contract schema compatibility modes (e.g. <em>Schema v2.3 Strict Protobuf/Avro</em>) and streaming Kafka topics.'
+                'With the <strong>Data Engineering</strong> profile active, Breakdown templates appear first on the Dashboard.',
+                'Use <strong>Drag-and-Drop Tree View</strong>, <strong>Table View</strong>, or <strong>Timeline / Gantt View</strong> to organize migration milestones, tasks, and owners.',
+                'Keep related runbooks, specs, and checklists bundled inside a single <strong>Project</strong>.'
               ],
-              tip: 'Documenting schema compatibility modes upfront prevents breaking changes when upstream transactional feeds evolve.'
+              tip: 'Use Ctrl+Z inside Breakdown Studio to undo structural edits, and Tab / Shift+Tab to indent/outdent items fast.'
             },
             {
               step: '02',
-              phase: 'Phase 2: Automated Ingestion',
-              title: 'Automate Lineage with dbt Artifacts & PDF Parsers',
-              icon: '📥',
-              location: 'Sidebar -> dbt Import / PDF Import',
-              actionTarget: 'pdf-import',
-              actionLabel: '📄 Open PDF Import',
+              phase: 'Phase 2: Multi-Table Lineage & Impact',
+              title: 'Map Lakehouse Tables & Dependency DAGs',
+              icon: '🧊',
+              location: 'Document Studio -> Data Sources',
+              actionTarget: 'editor',
+              actionLabel: '🗄️ Open Data Sources',
               items: [
-                'Drop dbt output artifacts (<code>manifest.json</code>, <code>run_results.json</code>, or <code>catalog.json</code>) into the <strong>dbt Import</strong> view.',
-                'The local parser automatically synthesizes model lineage, compiled SQL, materialization types, and test results into certified documentation.',
-                'Or drop legacy PDF architecture documents into <strong>PDF Import</strong> for automated heuristic text recognition.'
+                'Record multiple full table paths (e.g. <code>iceberg.bronze.events</code>, <code>iceberg.silver.events_clean</code>) with the <code>+</code> button.',
+                'Inspect upstream/downstream impact in the interactive <strong>Table Lineage DAG</strong> and export crisp SVG diagrams.',
+                'Run <strong>Table Impact Search</strong> before breaking schema changes to locate every affected doc and SQL snippet.'
               ],
-              tip: 'Synthesizing dbt artifacts saves hours of manual entry and guarantees 100% lineage accuracy.'
+              tip: 'Dotted paths automatically populate reusable catalog/schema/table autocomplete memory.'
             },
             {
               step: '03',
-              phase: 'Phase 3: Storage Architecture',
-              title: 'Document Lakehouse Storage & Partition Evolution',
-              icon: '🧊',
-              location: 'Editor -> Tab 2 (Source Mappings)',
-              actionTarget: 'editor',
-              actionLabel: '📋 Go to Source Mappings',
-              items: [
-                'Document storage table format: <strong>Apache Iceberg v2</strong> or <strong>Delta Lake</strong> with Z-Order clustering keys.',
-                'Specify partitioning schemes (e.g. <code>PARTITION BY date(event_timestamp)</code>), snapshot expiration, compaction cadences, and cold storage retention.',
-                'Use <strong>Quick Paste Columns</strong> to parse full DDL or catalog schemas in seconds.'
-              ],
-              tip: 'Documenting partition schemes prevents expensive full-table scans in downstream Trino/Spark queries.'
-            },
-            {
-              step: '04',
-              phase: 'Phase 4: Fault Tolerance & DLQ',
-              title: 'Configure Idempotency, DLQ Quarantines & Checkpoints',
-              icon: '🛠️',
-              location: 'Editor -> Tab 3 (SQL Workbench)',
+              phase: 'Phase 3: Multi-Dialect SQL & Diffing',
+              title: 'Extract Tables, Lint & Compare SQL',
+              icon: '💾',
+              location: 'Document Studio -> SQL / SQL Library',
               actionTarget: 'sql-library',
               actionLabel: '💾 Open SQL Library',
               items: [
-                'Author idempotent <code>MERGE INTO</code> queries with CDC deduplication logic in Spark/Trino SQL.',
-                'Specify Dead-Letter Queue (DLQ) S3/GCS paths for unparseable JSON/Avro records.',
-                'Document streaming checkpoint locations, cluster worker sizing (vCPU/RAM), and failure retry limits with exponential backoff.'
+                'Paste DDL, <code>MERGE INTO</code>, or transformation queries in Trino, Spark/Databricks, Snowflake, BigQuery, Postgres, or SQL Server.',
+                'Run the <strong>SQL Table Auto-Extractor</strong> to discover referenced tables without CTE false positives.',
+                'Lint syntax conventions, format queries, and review changes with the <strong>Side-by-Side LCS SQL Diff</strong>.'
               ],
-              tip: 'Documenting quarantine paths ensures zero data loss during upstream schema breaks or malformed payloads.'
+              tip: 'Save standardized compaction, backfill, and reconciliation snippets into the SQL Library.'
+            },
+            {
+              step: '04',
+              phase: 'Phase 4: Execution Agenda',
+              title: 'Coordinate Owners & Target Rollout Dates',
+              icon: '📅',
+              location: 'Sidebar -> Action Tracker',
+              actionTarget: 'action-tracker',
+              actionLabel: '📅 Open Action Tracker',
+              items: [
+                'Review every rollout step across all projects inside the <strong>Cross-Document Action Tracker</strong>.',
+                'Filter by <strong>Overdue</strong>, <strong>Due in 7 Days</strong>, <strong>Project</strong>, <strong>Owner</strong>, or <strong>Action Type</strong>.',
+                'Adjust target dates inline or click <strong>Open →</strong> to jump straight to that item inside Document Studio.'
+              ],
+              tip: 'Export filtered actions to formula-safe CSV to share status snapshots in standups.'
             },
             {
               step: '05',
-              phase: 'Phase 5: Run Auditing',
-              title: 'Audit Pipeline Executions & Monitor Latency',
-              icon: '⏱️',
-              location: 'Sidebar -> Test Executions',
-              actionTarget: 'executions',
-              actionLabel: '⏱️ View Pipeline Runs',
+              phase: 'Phase 5: Runbook Notes & Review',
+              title: 'Attach Operational Notes & Review Slides',
+              icon: '📝',
+              location: 'Document Studio -> Notes / Present',
+              actionTarget: 'scorecards',
+              actionLabel: '📊 Open Analytics',
               items: [
-                'Log automated or manual pipeline runs capturing execution timestamps, processed volume, defect counts, and runtime duration.',
-                'Track SLA pass/fail statuses to catch pipeline latency degradation before downstream BI models are impacted.',
-                'Review aggregate pipeline health on the <strong>Quality Scorecards</strong> dashboard.'
+                'Document rollback commands, alert channels, and SLA assumptions inside the sanitized <strong>Notes</strong> editor.',
+                'Verify final PDF layout in real time using <strong>Split-Screen Preview</strong>.',
+                'Walk architecture reviewers through milestones and SQL snippets via <strong>Presentation Mode</strong>.'
               ],
-              tip: 'Execution logs feed the quality scorecard pass rate metrics visible to engineering management.'
+              tip: 'Use Workspace Analytics to spot the most-referenced tables and highest-load action owners.'
             },
             {
               step: '06',
-              phase: 'Phase 6: Disaster Recovery & Backfill',
-              title: 'Document Disaster Recovery Runbook & Export Spec',
-              icon: '🔄',
-              location: 'Editor Header -> Export PDF / Settings',
+              phase: 'Phase 6: Portable Backup & Export',
+              title: 'Ship Editable PDFs, .docx & .dqpack v3.0',
+              icon: '📦',
+              location: 'Header -> Export / Settings',
               actionTarget: 'settings',
-              actionLabel: '⚙️ Go to Settings',
+              actionLabel: '⚙️ Open Settings',
               items: [
-                'Document step-by-step shell commands for partition range backfills (e.g. <code>airflow backfill -s YYYY-MM-DD -e YYYY-MM-DD --reset-dagruns</code>).',
-                'Click <strong>Export PDF</strong> to generate an engineering handover runbook with author credentials.',
-                'Click <strong>Backup</strong> to download a complete workspace snapshot (<code>dqd-full-backup-*.json</code>) for offline safety.'
+                'Export vector PDFs embedding lossless <code>DQD_DOC_V2:</code> JSON so teammates can re-import and edit anytime.',
+                'Bundle an entire initiative into a <code>.dqproj.json</code> or <code>.zip</code> project archive.',
+                'Back up the full workspace (documents, projects, SQL Library, templates, PDF branding, vocabulary) with <code>.dqpack</code> v3.0.'
               ],
-              tip: 'A clear backfill runbook reduces on-call mean time to recovery (MTTR) from hours to minutes during production outages.'
+              tip: 'Commit .dldoc or .dqproj.json files alongside your pipelines in Git for version-controlled documentation.'
             }
           ]
         },
@@ -12246,101 +11349,101 @@ WHERE order_id IS NULL
         data_modelling: {
           icon: '📐',
           name: 'Data Architecture & Modelling',
-          roleTitle: 'Data Architect / Enterprise Modeler / Analytics Architect',
+          roleTitle: 'Data Architect / Enterprise Modeler / Governance Lead',
           editionTag: 'Modelling Edition',
           themeColor: '#8B5CF6',
           badgeClass: 'badge-secondary',
-          mission: 'Establishes enterprise data architecture, Kimball star schemas, Data Vault 2.0 structures, normalized 3NF models, and enterprise bus matrices. Standardizes grain, surrogate keys, SCD policies, and semantic measures.',
+          mission: 'Standardizes enterprise models, governance policies, table lineage graphs, DDL reviews, cross-project impact checks, and branded architecture sign-off PDFs.',
           workflowSteps: [
             {
               step: '01',
-              phase: 'Phase 1: Paradigm & Grain',
-              title: 'Declare Architectural Paradigm & Atomic Grain',
+              phase: 'Phase 1: Governance & Templates',
+              title: 'Start from Governance & Architecture Templates',
               icon: '⭐',
-              location: 'Editor -> Tab 1 (Metadata)',
-              actionTarget: 'editor',
-              actionLabel: '✏️ Open Document Editor',
-              items: [
-                'Select Subtype: <strong>Dimensional Star Schema</strong>, <strong>Data Vault 2.0</strong>, <strong>Logical & Relational (3NF)</strong>, or <strong>Semantic Layer & Bus Matrix</strong>.',
-                'Declare the atomic grain: e.g. <em>One row per transaction order line item (order_id, item_seq)</em>.',
-                'Classify entities: Transactional Fact, Periodic Snapshot, Accumulating Snapshot, or Hub/Link/Satellite in Data Vault.',
-                'Identify primary natural business keys and target domain classification.'
-              ],
-              tip: 'Golden Rule of Modelling: Never write physical DDL before declaring the exact business grain of the entity.'
-            },
-            {
-              step: '02',
-              phase: 'Phase 2: Schema Definition',
-              title: 'Bulk Ingest Schema via Quick-Paste Columns',
-              icon: '📋',
-              location: 'Editor -> Tab 2 (Source Mappings)',
-              actionTarget: 'editor',
-              actionLabel: '📋 Go to Source Mappings',
-              items: [
-                'In Tab 2, click <strong>Quick Paste Columns</strong> to paste 100+ column definitions directly from SQL DDL, Trino DESCRIBE, or Excel sheets.',
-                'The parser normalizes delimiters (commas, pipes, tabs, newlines) and auto-detects data types.',
-                'Document primary natural keys, foreign key relationships, and nullability constraints.'
-              ],
-              tip: 'Eliminates hours of manual data entry and ensures standardized column casing and type consistency.'
-            },
-            {
-              step: '03',
-              phase: 'Phase 3: Surrogate Keys & SCD',
-              title: 'Configure Surrogate Key & SCD Type 2 Strategy',
-              icon: '🔑',
-              location: 'Editor -> Tab 1 (Specialized Attributes)',
+              location: 'Dashboard -> Templates',
               actionTarget: 'templates',
               actionLabel: '📋 Browse Templates',
               items: [
-                'Define surrogate key hashing strategy: e.g. <code>MD5(tenant_id || "-" || natural_key) AS customer_sk</code>.',
-                'Document Slowly Changing Dimension (SCD) policies, including <code>valid_from</code>, <code>valid_to</code>, and <code>is_current</code> timestamp flags for point-in-time historical reporting.',
-                'Define null foreign key handling standard: substitute NULL with <code>-1</code> (Unknown / Early Arriving member row).'
+                'With the <strong>Data Modelling</strong> profile active, Governance Policy & Architecture templates lead the Dashboard.',
+                'Organize domain models and policy docs inside color-coded <strong>Projects</strong> with tags.',
+                'Create reusable architectural templates via <strong>Save as Template</strong> so every team follows one standard.'
               ],
-              tip: 'Surrogate keys decouple analytical models from changing source system operational keys.'
+              tip: 'Pin core enterprise specs with ★ inside the Document Library for instant team reference.'
+            },
+            {
+              step: '02',
+              phase: 'Phase 2: Entity Paths & Lineage DAG',
+              title: 'Register Tables & Visualize Architecture Graphs',
+              icon: '🗺️',
+              location: 'Document Studio -> Data Sources',
+              actionTarget: 'editor',
+              actionLabel: '✨ Open Document Studio',
+              items: [
+                'Add every catalog/schema/table entity using the multi-row <strong>Target Table Path</strong> builder.',
+                'Generate an interactive <strong>Table Lineage DAG</strong> to validate upstream/downstream relationships and export as SVG.',
+                'Use <strong>Table Impact Search</strong> to audit everywhere a conformed dimension or core fact is referenced.'
+              ],
+              tip: 'Top Referenced Tables on the Workspace Analytics view highlights your most critical enterprise entities.'
+            },
+            {
+              step: '03',
+              phase: 'Phase 3: DDL Workbench & Diff',
+              title: 'Store Certified DDL & Compare Versions',
+              icon: '💾',
+              location: 'Document Studio -> SQL / SQL Library',
+              actionTarget: 'sql-library',
+              actionLabel: '💾 Open SQL Library',
+              items: [
+                'Store canonical DDL and semantic definitions across Snowflake, BigQuery, Trino, Databricks, Postgres, or SQL Server.',
+                'Check style & dialect compliance with the built-in <strong>SQL Formatter & Linter</strong>.',
+                'Use <strong>Side-by-Side LCS SQL Diff</strong> during architecture review board sessions.'
+              ],
+              tip: 'Run Table Auto-Extractor on complex view SQL to keep documented sources synchronized automatically.'
             },
             {
               step: '04',
-              phase: 'Phase 4: Transformation Lineage',
-              title: 'Map Source-to-Target Column Transformations',
-              icon: '🔄',
-              location: 'Editor -> Tab 2 (Source-to-Target Table)',
-              actionTarget: 'documents',
-              actionLabel: '📑 Browse Documents',
+              phase: 'Phase 4: Implementation Breakdown',
+              title: 'Plan Delivery Milestones & Reviews',
+              icon: '📅',
+              location: 'Document Studio -> Breakdown / Action Tracker',
+              actionTarget: 'action-tracker',
+              actionLabel: '📅 Open Action Tracker',
               items: [
-                'Use the interactive Column Mapping table to document field-level transformation logic: CASE statements, type casts, string trimmings, currency conversions, and masking policies for sensitive PII data.',
-                'Document relationship cardinalities: 1:1, 1:N, or M:N junction tables.'
+                'Capture schema review checkpoints, migrations, and stakeholder approvals as structured breakdown items.',
+                'Visualize timelines in <strong>Gantt / Timeline View</strong> grouped by Hierarchy, Owner, or Action Type.',
+                'Track open actions across all modelling initiatives inside the <strong>Action Tracker</strong>.'
               ],
-              tip: 'Provides an unambiguous transformation blueprint for ETL and dbt engineers to build against.'
+              tip: 'Filter Action Tracker by Project to focus architecture review meetings on one domain at a time.'
             },
             {
               step: '05',
-              phase: 'Phase 5: Bus Matrix Integration',
-              title: 'Integrate Conformed Dimensions & Bus Matrix',
-              icon: '🌐',
-              location: 'Editor -> Tab 1 (Attributes) & Tab 4 (Rules)',
-              actionTarget: 'rules',
-              actionLabel: '🛡️ Open Rules Catalog',
+              phase: 'Phase 5: Rich Notes & Review Mode',
+              title: 'Capture Decisions & Present Cleanly',
+              icon: '📽️',
+              location: 'Document Studio -> Notes / Presentation Mode',
+              actionTarget: 'scorecards',
+              actionLabel: '📊 Open Analytics',
               items: [
-                'Map shared conformed dimensions (<code>dim_date</code>, <code>dim_customer</code>, <code>dim_product</code>, <code>dim_geography</code>) across enterprise business processes in the Enterprise Bus Matrix.',
-                'Document certified semantic layer measures and additive vs semi-additive aggregation rules.',
-                'Identify degenerate dimensions (order numbers without dimension tables) and junk dimensions.'
+                'Document grain definitions, SCD policies, surrogate keys, and ADR rationale in the <strong>Notes</strong> rich text editor.',
+                'Use <strong>Split-Screen Live Preview</strong> to inspect page breaks and layout while authoring.',
+                'Run <strong>Presentation Mode</strong> to walk leadership through architecture specs slide by slide.'
               ],
-              tip: 'Conformed dimensions enable seamless drill-across queries across disparate business facts.'
+              tip: 'Rich Text Notes are XSS-sanitized automatically before saving or exporting.'
             },
             {
               step: '06',
-              phase: 'Phase 6: Architecture Sign-Off',
-              title: 'Store DDL Specification & Generate Review PDF',
+              phase: 'Phase 6: Branded PDF & Export Pack',
+              title: 'Publish Branded Specs & Full Backups',
               icon: '📜',
-              location: 'Editor -> Tab 3 (SQL Workbench) & Export PDF',
+              location: 'Settings -> PDF Studio / Smart Export',
               actionTarget: 'settings',
-              actionLabel: '⚙️ Go to Settings',
+              actionLabel: '⚙️ PDF Branding Studio',
               items: [
-                'Store certified DDL statements in the SQL Workbench with dialect tags (PostgreSQL, Snowflake, BigQuery).',
-                'Click <strong>Export PDF</strong> to produce a formal architecture review specification with author attribution and digital sign-off blocks.',
-                'Export <code>.dldoc</code> to version control your model specifications in Git alongside your dbt schemas.'
+                'Apply corporate accent colors, cover layouts (Executive / Minimal / Compact), watermarks (DRAFT/APPROVED), and custom logos.',
+                'Export to <strong>PDF</strong> (editable round-trip), <strong>Notion Markdown</strong>, <strong>Confluence Wiki</strong>, <strong>Word (.docx)</strong>, or <strong>HTML</strong>.',
+                'Archive your workspace losslessly with <strong>.dqpack v3.0</strong> or <strong>Full JSON Backup v2.0</strong>.'
               ],
-              tip: 'Store .dldoc files in Git for automated architectural reviews and change control tracking.'
+              tip: 'Every backup preserves Projects, Templates, SQL Library, PDF Branding, and learned autocomplete vocabulary.'
             }
           ]
         }
@@ -12352,14 +11455,14 @@ WHERE order_id IS NULL
       // Build HTML
       let html = `
         <div class="how-container">
-          <!-- Glassmorphism Hero Banner -->
+          <!-- Hero Banner -->
           <div class="how-hero">
             <div class="how-hero-header">
               <div>
                 <div class="how-hero-tag">📖 Multi-Discipline Engineering Manual</div>
                 <h1 class="how-hero-title">How To Use Data Workspace Documenter</h1>
                 <p class="how-hero-desc">
-                  This portable, zero-dependency suite dynamically adapts its forms, templates, metadata attributes, and validation rules to <strong>4 specialized engineering disciplines</strong>. Select your profile below for clear step-by-step workflows and best practices.
+                  This offline, single-file-capable suite adapts Dashboard templates and workflows to <strong>4 specialized data disciplines</strong> while unifying Specifications, Breakdowns, Projects, Lineage, SQL, Analytics, Action Tracking, and Branded PDF Exports.
                 </p>
               </div>
 
@@ -12368,14 +11471,14 @@ WHERE order_id IS NULL
                   <span class="how-active-dot"></span>
                   <span>Active Workspace: <strong>${this.escapeHtml(profile.label || profile.name)}</strong></span>
                 </div>
-                <span style="font-size: 11px; color: var(--text-muted);">100% Offline • Windows Portable</span>
+                <span style="font-size: 11px; color: var(--text-muted);">100% Offline • Single-File Portable</span>
               </div>
             </div>
 
             <div class="how-hero-controls">
               <div class="how-search-box">
                 <span class="how-search-icon">🔍</span>
-                <input type="text" id="how-guide-search" placeholder="Filter workflow steps (e.g. dbt, Airflow, CAPA, Iceberg, formula, PDF)..." value="${this.escapeHtml(this._howToUseSearchQuery || '')}">
+                <input type="text" id="how-guide-search" placeholder="Filter guide (e.g. Lineage, Timeline, Regex, Presentation, docx, dqpack, PDF)..." value="${this.escapeHtml(this._howToUseSearchQuery || '')}">
               </div>
 
               <div class="how-quick-links">
@@ -12420,7 +11523,6 @@ WHERE order_id IS NULL
       `;
 
       if (!isUniversalTab && currentDiscipline) {
-        // PROFILE SPECIFIC VIEW
         const subtypes = (activeProfileData.subtypes) || [];
         const isCurrentActive = currentProfileKey === activeTab;
 
@@ -12454,7 +11556,6 @@ WHERE order_id IS NULL
             </div>
           </div>
 
-          <!-- Document Subtypes for this profile -->
           <div class="card">
             <div class="card-header" style="justify-content: space-between;">
               <span class="card-title">📑 Supported Document Subtypes (${subtypes.length})</span>
@@ -12475,7 +11576,6 @@ WHERE order_id IS NULL
             </div>
           </div>
 
-          <!-- Step-by-Step End-to-End Workflow (Enhanced Clear Design) -->
           <div class="card">
             <div class="card-header" style="justify-content: space-between;">
               <div>
@@ -12501,22 +11601,18 @@ WHERE order_id IS NULL
                           </span>
                         </div>
                       </div>
-
                       <div class="how-step-location">
                         <span>${this.escapeHtml(ws.location)}</span>
                       </div>
                     </div>
-
                     <ul class="how-step-checklist">
                       ${ws.items.map(item => `<li>${item}</li>`).join('')}
                     </ul>
-
                     <div class="how-step-footer">
                       <div class="how-step-tip">
                         <span>💡</span>
                         <span><strong>Pro-Tip:</strong> ${this.escapeHtml(ws.tip)}</span>
                       </div>
-
                       <button class="btn btn-outline btn-sm btn-how-jump" data-target="${ws.actionTarget}">
                         <span>${ws.actionLabel}</span>
                       </button>
@@ -12528,204 +11624,74 @@ WHERE order_id IS NULL
           </div>
         `;
       } else {
-        // UNIVERSAL WORKFLOWS VIEW
         html += `
-          <!-- Universal Core Architecture -->
           <div class="card">
             <div class="card-header">
-              <span class="card-title">🌐 Platform Core Architecture & Universal Capabilities</span>
+              <span class="card-title">🌐 Platform Core Architecture &amp; Pro Suite</span>
             </div>
             <div class="card-body">
-              <p style="font-size: 13px; color: var(--text-muted); margin-bottom: 20px; line-height: 1.6;">
-                Regardless of which engineering profile you use, Data Workspace Documenter provides unified, offline-first enterprise tooling for specifications, audits, file transfers, and reporting.
-              </p>
-
               <div class="grid-cols-3" style="gap: 16px;">
                 <div class="how-subtype-card">
                   <div class="how-subtype-header">
-                    <span class="how-subtype-icon">📦</span>
-                    <span class="how-subtype-title">Single-File .dldoc Format</span>
+                    <span class="how-subtype-icon">✨</span>
+                    <span class="how-subtype-title">Unified Studio</span>
                   </div>
                   <div class="how-subtype-desc">
-                    Encapsulates complete specifications, lineage mappings, multi-dialect queries, 12-dimension rules, and audit history into a single Git-friendly JSON document (.dldoc). Full backward compatibility with legacy .dqdoc files.
+                    Author Specifications, Breakdowns, and Hybrid documents in one streamlined studio with multi-table paths, live Split-Screen Preview, Rich Text Notes, and Custom Reusable Templates.
                   </div>
                 </div>
-
                 <div class="how-subtype-card">
                   <div class="how-subtype-header">
-                    <span class="how-subtype-icon">🔒</span>
-                    <span class="how-subtype-title">100% Offline & Private</span>
+                    <span class="how-subtype-icon">📁</span>
+                    <span class="how-subtype-title">Projects, Tags &amp; Packs</span>
                   </div>
                   <div class="how-subtype-desc">
-                    Zero server dependencies, zero external network telemetry, and zero cloud API keys required. All documents, queries, and audit logs reside strictly in your private local browser IndexedDB storage.
+                    Group documents and breakdowns into color-coded Projects with tags and Pinned filters. Export/re-import selective <code>.dqproj.json</code> or <code>.zip</code> project packs anytime.
                   </div>
                 </div>
-
                 <div class="how-subtype-card">
                   <div class="how-subtype-header">
-                    <span class="how-subtype-icon">🔄</span>
-                    <span class="how-subtype-title">Flexible Draft/Publish</span>
+                    <span class="how-subtype-icon">📅</span>
+                    <span class="how-subtype-title">Action Tracker &amp; Analytics</span>
                   </div>
                   <div class="how-subtype-desc">
-                    Supports non-blocking guidance: publish specifications even with incomplete fields during rapid prototyping. Track formal version numbers, revision notes, and digital sign-off approvals.
+                    Track every breakdown item across all documents with urgency filters, inline date editing, CSV export, Chart.js Workspace Analytics, and Top Referenced Tables.
                   </div>
                 </div>
-
                 <div class="how-subtype-card">
                   <div class="how-subtype-header">
-                    <span class="how-subtype-icon">📑</span>
-                    <span class="how-subtype-title">Executive PDF Generator</span>
+                    <span class="how-subtype-icon">🗺️</span>
+                    <span class="how-subtype-title">Lineage DAG &amp; SQL Suite</span>
                   </div>
                   <div class="how-subtype-desc">
-                    Powered by bundled jsPDF and jsPDF-AutoTable. Generates multi-page, publication-ready PDF audit reports featuring anti-orphan headers, off-screen defect trend charts, and author contact cards.
+                    Interactive SVG Table Lineage graph, SQL Table Auto-Extractor (CTE-safe), Formatter, Multi-Dialect Linter, Side-by-Side LCS SQL Diff, and Cross-Document Table Impact Search.
                   </div>
                 </div>
-
                 <div class="how-subtype-card">
                   <div class="how-subtype-header">
-                    <span class="how-subtype-icon">🛡️</span>
-                    <span class="how-subtype-title">CSV & Excel Security</span>
+                    <span class="how-subtype-icon">📽️</span>
+                    <span class="how-subtype-title">Presentation &amp; Smart Export</span>
                   </div>
                   <div class="how-subtype-desc">
-                    Powered by SheetJS with automated CSV Formula Injection Sanitization. Any fields starting with '=', '+', '-', '@', '\t', or '\r' are automatically apostrophe-prefixed to protect corporate spreadsheets.
+                    Full-screen Stakeholder Review slide deck with Tree/Timeline toggle and dark/light slides. Smart Export Pack creates Notion Markdown (with Mermaid), Confluence Wiki, Word <code>.docx</code>, and HTML.
                   </div>
                 </div>
-
                 <div class="how-subtype-card">
                   <div class="how-subtype-header">
-                    <span class="how-subtype-icon">💾</span>
-                    <span class="how-subtype-title">Multi-Dialect SQL Workbench</span>
+                    <span class="how-subtype-icon">🎨</span>
+                    <span class="how-subtype-title">PDF Branding &amp; Lossless Round-Trip</span>
                   </div>
                   <div class="how-subtype-desc">
-                    Dedicated workbench supporting Snowflake, Trino, PostgreSQL, MySQL, SQL Server, and ANSI SQL. Includes syntax tagging, line numbering, query copy, and a global SQL Library repository.
+                    Customize cover layout, accent color, watermark, header/footer, and logo. All exported PDFs embed lossless <code>DQD_DOC_V2:</code> metadata for instant re-import and editing.
                   </div>
                 </div>
               </div>
             </div>
           </div>
 
-          <!-- Ingestion & Parsers Suite -->
           <div class="card">
             <div class="card-header">
-              <span class="card-title">📥 Automated Ingestion & Local Parsers Suite</span>
-            </div>
-            <div class="card-body">
-              <div class="how-workflow-stepper">
-                <div class="how-step-card" style="--step-accent: #00A6A6;">
-                  <div class="how-step-top">
-                    <div class="how-step-identity">
-                      <div class="how-step-num">01</div>
-                      <div class="how-step-meta">
-                        <span class="how-step-phase">Local Parser</span>
-                        <span class="how-step-title">
-                          <span>🧩</span>
-                          <span>dbt Artifacts Local Parser (dbt-import)</span>
-                        </span>
-                      </div>
-                    </div>
-                    <div class="how-step-location">Sidebar -> dbt Import</div>
-                  </div>
-                  <ul class="how-step-checklist">
-                    <li>Drag-and-drop your dbt project output artifacts (<code>manifest.json</code>, <code>run_results.json</code>, or <code>catalog.json</code>).</li>
-                    <li>The parser automatically synthesizes model lineage, compiled SQL, materialization types, and test results into certified documentation in seconds.</li>
-                  </ul>
-                  <div class="how-step-footer">
-                    <div class="how-step-tip">
-                      <span>💡</span>
-                      <span><strong>Pro-Tip:</strong> Converts complex multi-model dbt DAGs into structured audit records in under 10 seconds.</span>
-                    </div>
-                    <button class="btn btn-outline btn-sm btn-how-jump" data-target="pdf-import"><span>📄 Open Ingestion</span></button>
-                  </div>
-                </div>
-
-                <div class="how-step-card" style="--step-accent: #4472C4;">
-                  <div class="how-step-top">
-                    <div class="how-step-identity">
-                      <div class="how-step-num">02</div>
-                      <div class="how-step-meta">
-                        <span class="how-step-phase">OCR & Text Recognition</span>
-                        <span class="how-step-title">
-                          <span>📄</span>
-                          <span>PDF Text Extraction & Heuristic Field Mapping</span>
-                        </span>
-                      </div>
-                    </div>
-                    <div class="how-step-location">Sidebar -> PDF Import</div>
-                  </div>
-                  <ul class="how-step-checklist">
-                    <li>Using 100% locally bundled PDF.js, drop legacy PDF specifications or architecture documents.</li>
-                    <li>The parser scans for domains, tables, SLAs, and SQL statements, automatically populating new document fields.</li>
-                  </ul>
-                  <div class="how-step-footer">
-                    <div class="how-step-tip">
-                      <span>💡</span>
-                      <span><strong>Pro-Tip:</strong> Zero cloud OCR dependencies—runs purely inside your Windows browser sandbox.</span>
-                    </div>
-                    <button class="btn btn-outline btn-sm btn-how-jump" data-target="pdf-import"><span>📄 Open PDF Import</span></button>
-                  </div>
-                </div>
-
-                <div class="how-step-card" style="--step-accent: #EA580C;">
-                  <div class="how-step-top">
-                    <div class="how-step-identity">
-                      <div class="how-step-num">03</div>
-                      <div class="how-step-meta">
-                        <span class="how-step-phase">Schema Accelerator</span>
-                        <span class="how-step-title">
-                          <span>📋</span>
-                          <span>Quick-Paste Column Bulk Ingestion</span>
-                        </span>
-                      </div>
-                    </div>
-                    <div class="how-step-location">Editor -> Tab 2 (Source Mappings)</div>
-                  </div>
-                  <ul class="how-step-checklist">
-                    <li>When defining schema columns, click <strong>Quick Paste Columns</strong> in the Source Mappings tab.</li>
-                    <li>Paste raw text from SQL DDL, Trino DESCRIBE, or spreadsheet columns. The engine normalizes commas, pipes, tabs, and spaces with automated type detection.</li>
-                  </ul>
-                  <div class="how-step-footer">
-                    <div class="how-step-tip">
-                      <span>💡</span>
-                      <span><strong>Pro-Tip:</strong> Saves hours of repetitive manual data entry when onboarding large enterprise tables.</span>
-                    </div>
-                    <button class="btn btn-outline btn-sm btn-how-jump" data-target="editor"><span>✏️ Open Editor</span></button>
-                  </div>
-                </div>
-
-                <div class="how-step-card" style="--step-accent: #8B5CF6;">
-                  <div class="how-step-top">
-                    <div class="how-step-identity">
-                      <div class="how-step-num">04</div>
-                      <div class="how-step-meta">
-                        <span class="how-step-phase">Backup & Portability</span>
-                        <span class="how-step-title">
-                          <span>💾</span>
-                          <span>Full Workspace Backup & Cross-PC Portability</span>
-                        </span>
-                      </div>
-                    </div>
-                    <div class="how-step-location">Topbar -> Backup / Settings</div>
-                  </div>
-                  <ul class="how-step-checklist">
-                    <li>To transfer your entire workspace to another Windows PC without a server: click <strong>Backup</strong> in the top navbar to download <code>dqd-full-backup-YYYY-MM-DD.json</code>.</li>
-                    <li>On the second machine, open Settings and click <strong>Restore Backup</strong>.</li>
-                  </ul>
-                  <div class="how-step-footer">
-                    <div class="how-step-tip">
-                      <span>💡</span>
-                      <span><strong>Pro-Tip:</strong> Settings can also be exported as a portable .env file for standardized team deployments.</span>
-                    </div>
-                    <button class="btn btn-outline btn-sm btn-how-jump" data-target="settings"><span>⚙️ Open Settings</span></button>
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <!-- Keyboard Shortcuts & Power Tips -->
-          <div class="card">
-            <div class="card-header">
-              <span class="card-title">⌨️ Keyboard Shortcuts & Power-User Features</span>
+              <span class="card-title">⌨️ Keyboard Shortcuts &amp; Backup Portability</span>
             </div>
             <div class="card-body">
               <div class="grid-cols-2" style="gap: 16px;">
@@ -12740,24 +11706,34 @@ WHERE order_id IS NULL
                     </thead>
                     <tbody>
                       <tr>
+                        <td><code>Ctrl + K</code></td>
+                        <td>Command Palette</td>
+                        <td>Quick launch views, docs, projects, SQL queries &amp; actions</td>
+                      </tr>
+                      <tr>
+                        <td><code>Ctrl + Shift + F</code></td>
+                        <td>Deep Regex Search</td>
+                        <td>Full-text search across SQL, Notes, Tables, Breakdowns &amp; Projects with <code>&lt;mark&gt;</code> snippets</td>
+                      </tr>
+                      <tr>
+                        <td><code>Ctrl + S</code></td>
+                        <td>Save Document</td>
+                        <td>Saves current Document or Breakdown immediately</td>
+                      </tr>
+                      <tr>
+                        <td><code>Ctrl + Z</code></td>
+                        <td>Undo Breakdown Edit</td>
+                        <td>Steps backward through Breakdown Studio edit history</td>
+                      </tr>
+                      <tr>
                         <td><code>Ctrl + B</code></td>
                         <td>Toggle Sidebar</td>
                         <td>Expands or collapses the left navigation drawer</td>
                       </tr>
                       <tr>
-                        <td><code>Navbar Search</code></td>
-                        <td>Unified Search</td>
-                        <td>Instant keyword search across documents, queries, columns, and team members</td>
-                      </tr>
-                      <tr>
-                        <td><code>Ctrl + S</code></td>
-                        <td>Save Document</td>
-                        <td>Triggers quick-save when actively authoring in the Editor</td>
-                      </tr>
-                      <tr>
-                        <td><code>Esc</code></td>
-                        <td>Close Modal</td>
-                        <td>Closes any active overlay dialog or search dropdown</td>
+                        <td><code>← / → / Space</code></td>
+                        <td>Presentation Slides</td>
+                        <td>Navigate Stakeholder Review Mode slides (<code>Esc</code> to exit)</td>
                       </tr>
                     </tbody>
                   </table>
@@ -12765,18 +11741,24 @@ WHERE order_id IS NULL
 
                 <div>
                   <div class="how-callout" style="margin-bottom: 12px;">
-                    <span class="how-callout-icon">📚</span>
+                    <span class="how-callout-icon">📦</span>
                     <div>
-                      <strong>Smart Autocomplete Dictionary (.txt)</strong><br>
-                      The app auto-learns unique terms (catalogs, schemas, domains, owners, transformation rules) and persists them to an editable dictionary (<code>autocomplete_vocabulary.txt</code>). Export or import it in Settings.
+                      <strong>Lossless Backup (.dqpack v3.0 &amp; JSON v2.0)</strong><br>
+                      Full workspace exports capture <strong>Documents</strong>, <strong>Projects</strong>, <strong>SQL Library</strong>, <strong>Custom Templates</strong>, <strong>Breakdowns</strong>, <strong>PDF Branding</strong>, and <strong>Autocomplete Vocabulary</strong> — backward-compatible with older v2.x packs.
                     </div>
                   </div>
-
-                  <div class="how-callout">
-                    <span class="how-callout-icon">👤</span>
+                  <div class="how-callout" style="margin-bottom: 12px;">
+                    <span class="how-callout-icon">🔒</span>
                     <div>
-                      <strong>User Attribution & Directory</strong><br>
-                      Assign documents to multiple teammates. The <strong>User Directory</strong> view tracks contribution counts, active domains, and contact cards across the enterprise.
+                      <strong>100% Offline &amp; XSS-Protected</strong><br>
+                      All libraries (jsPDF, pdf.js, SheetJS, Chart.js) run locally inside your browser with IndexedDB storage. Rich notes use allowlist sanitization and CSV exports guard against formula injection.
+                    </div>
+                  </div>
+                  <div class="how-callout">
+                    <span class="how-callout-icon">📄</span>
+                    <div>
+                      <strong>Single-File Portable Build</strong><br>
+                      Run <code>node build-single-file.js</code> to generate <code>Data-Workspace-Documenter.html</code> — the entire workspace in one offline HTML file.
                     </div>
                   </div>
                 </div>
@@ -12950,11 +11932,11 @@ WHERE order_id IS NULL
             <div class="grid-cols-3">
               <div class="form-group">
                 <label class="form-label">Username / Author Name</label>
-                <input type="text" id="set-in-username" class="form-control" value="${this.escapeHtml(cfgUser.username || '')}" placeholder="e.g. alaa or Alaa Mohamed">
+                <input type="text" id="set-in-username" class="form-control" value="${this.escapeHtml(cfgUser.username || '')}" placeholder="e.g. jdoe or Jane Doe">
               </div>
               <div class="form-group">
                 <label class="form-label">User Email</label>
-                <input type="email" id="set-in-useremail" class="form-control" value="${this.escapeHtml(cfgUser.useremail || '')}" placeholder="e.g. alaa.mohamed@company.com">
+                <input type="email" id="set-in-useremail" class="form-control" value="${this.escapeHtml(cfgUser.useremail || '')}" placeholder="e.g. analyst@company.com">
               </div>
               <div class="form-group">
                 <label class="form-label">User Phone</label>
@@ -12967,6 +11949,22 @@ WHERE order_id IS NULL
             </div>
           </div>
         </div>
+
+        <!-- Custom PDF Branding & Cover Theme Studio Card -->
+        ${typeof this.renderPdfThemeStudioHtml === 'function' ? `
+          <div class="card" id="card-pdf-theme-studio" style="margin-bottom: 20px;">
+            <div class="card-header" style="justify-content: space-between;">
+              <div style="display: flex; align-items: center; gap: 10px;">
+                <span style="font-size: 20px;">🎨</span>
+                <span class="card-title">Custom PDF Branding &amp; Cover Theme Studio</span>
+              </div>
+              <span class="badge badge-info">Live Preview</span>
+            </div>
+            <div class="card-body">
+              ${this.renderPdfThemeStudioHtml()}
+            </div>
+          </div>
+        ` : ''}
 
         <div class="grid-cols-2">
           <!-- Branding Configuration -->
@@ -13146,6 +12144,7 @@ WHERE order_id IS NULL
       `;
 
       // Event handlers
+      this.bindPdfThemeStudioEvents?.(container.querySelector('#card-pdf-theme-studio') || container);
       document.getElementById('set-sel-team-profile')?.addEventListener('change', (e) => {
         this.switchTeamProfile(e.target.value, false);
         this.renderSettings(container);
@@ -13239,8 +12238,8 @@ WHERE order_id IS NULL
       document.getElementById('set-import-vocab-file')?.addEventListener('change', async (e) => {
         if (e.target.files[0]) this.importVocabularyTxt(e.target.files[0]);
       });
-      document.getElementById('btn-reset-vocab')?.addEventListener('click', () => {
-        if (confirm('Reset vocabulary dictionary to defaults?')) {
+      document.getElementById('btn-reset-vocab')?.addEventListener('click', async () => {
+        if (await this.showConfirmModal('Reset vocabulary dictionary to defaults?', 'Reset Vocabulary', 'Reset', true)) {
           localStorage.removeItem('DQD_VOCABULARY');
           this.initVocabulary();
           this.renderDatalists();
@@ -13249,8 +12248,8 @@ WHERE order_id IS NULL
         }
       });
 
-      document.getElementById('btn-reset-defaults')?.addEventListener('click', () => {
-        if (confirm('Reset all custom settings to default config.js values?')) {
+      document.getElementById('btn-reset-defaults')?.addEventListener('click', async () => {
+        if (await this.showConfirmModal('Reset all custom settings to default config.js values?', 'Reset Settings', 'Reset', true)) {
           localStorage.removeItem('DQD_CONFIG_OVERRIDE');
           this.initConfig();
           this.applyBranding();
@@ -13345,28 +12344,29 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
         this.navigateTo('settings');
         this.showToast('Configuration imported successfully', 'success');
       } catch (e) {
-        alert('Error parsing configuration: ' + e.message);
+        this.showToast('Error parsing configuration: ' + e.message, 'error');
       }
     },
 
-    // Full Workspace Backup & Restore
+    // Full Workspace Backup & Restore (v2.0)
     async exportCompleteBackup() {
       const backup = {
-        app: "Data Quality Documenter",
-        version: "1.0",
+        app: "Data Workspace Documenter",
+        version: "2.0",
         exportedAt: new Date().toISOString(),
         config: this.config,
-        documents: this.documents,
-        rules: this.rules,
-        templates: this.templates,
-        executions: this.executions,
-        issues: this.issues,
-        audit: this.auditLogs
+        documents: this.documents || [],
+        projects: this.projects || [],
+        sqlAssertions: this.sqlAssertions || [],
+        templates: this.templates || [],
+        breakdowns: this.breakdowns || [],
+        vocabulary: this.vocabulary || null,
+        audit: this.auditLogs || []
       };
 
       const filename = `dqd-full-backup-${new Date().toISOString().slice(0, 10)}.json`;
       this.downloadJson(backup, filename);
-      this.showToast('Complete backup downloaded', 'success');
+      this.showToast(`Complete backup downloaded (${backup.documents.length} docs, ${backup.projects.length} projects, ${backup.sqlAssertions.length} SQL queries)`, 'success');
     },
 
     async restoreCompleteBackup(file) {
@@ -13374,31 +12374,47 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
         const text = await file.text();
         const data = JSON.parse(text);
 
-        if (!data.documents && !data.rules) {
-          alert('Invalid backup file structure.');
+        if (!data || (!data.documents && !data.projects && !data.sqlAssertions && !data.templates && !data.rules)) {
+          this.showToast('Invalid backup file structure.', 'error');
           return;
         }
 
-        if (!confirm(`Restore backup containing ${(data.documents || []).length} documents and ${(data.rules || []).length} rules? This will merge with existing records.`)) {
+        const docCnt = (data.documents || []).length;
+        const projCnt = (data.projects || []).length;
+        const sqlCnt = (data.sqlAssertions || []).length;
+        const tplCnt = (data.templates || []).length;
+        if (!(await this.showConfirmModal(`Restore backup containing ${docCnt} documents, ${projCnt} projects, ${sqlCnt} SQL queries, and ${tplCnt} templates? This will merge with existing records.`, 'Restore Backup', 'Restore', false))) {
           return;
         }
 
-        if (data.documents) {
-          for (const d of data.documents) {
-            await this.dbPut('documents', d);
-            const idx = this.documents.findIndex(x => x.id === d.id);
-            if (idx >= 0) this.documents[idx] = d;
-            else this.documents.push(d);
+        const mergeStore = async (storeName, arr, targetKey) => {
+          if (!Array.isArray(arr)) return;
+          if (!Array.isArray(this[targetKey])) this[targetKey] = [];
+          for (const item of arr) {
+            await this.dbPut(storeName, item);
+            const idx = this[targetKey].findIndex(x => x.id === item.id);
+            if (idx >= 0) this[targetKey][idx] = item;
+            else this[targetKey].push(item);
           }
-        }
+        };
 
-        if (data.rules) {
-          for (const r of data.rules) {
-            await this.dbPut('rules', r);
-            const idx = this.rules.findIndex(x => x.id === r.id);
-            if (idx >= 0) this.rules[idx] = r;
-            else this.rules.push(r);
-          }
+        await mergeStore('documents', data.documents, 'documents');
+        if (Array.isArray(data.documents)) data.documents.forEach(d => this.learnUniqueValuesFromDoc?.(d));
+        await mergeStore('projects', data.projects, 'projects');
+        await mergeStore('sql_assertions', data.sqlAssertions, 'sqlAssertions');
+        await mergeStore('templates', data.templates, 'templates');
+        await mergeStore('breakdowns', data.breakdowns, 'breakdowns');
+        if (Array.isArray(data.rules)) await mergeStore('rules', data.rules, 'rules');
+
+        if (data.vocabulary && typeof data.vocabulary === 'object') {
+          this.vocabulary = this.vocabulary || {};
+          Object.entries(data.vocabulary).forEach(([cat, vals]) => {
+            if (!Array.isArray(vals)) return;
+            const existing = new Set(Array.isArray(this.vocabulary[cat]) ? this.vocabulary[cat] : []);
+            vals.forEach(v => { if (v) existing.add(v); });
+            this.vocabulary[cat] = Array.from(existing);
+          });
+          this.saveVocabulary?.();
         }
 
         if (data.config) {
@@ -13407,12 +12423,13 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
           this.applyBranding();
         }
 
-        await this.logAudit('Backup Restored', `Restored backup file ${file.name}`, 'User');
+        await this.logAudit('Backup Restored', `Restored backup file ${file.name} (${docCnt} docs, ${projCnt} projects, ${sqlCnt} SQL)`, 'User');
+        this.renderDatalists?.();
         this.updateSidebarBadges();
         this.navigateTo('dashboard');
         this.showToast('Workspace restored successfully!', 'success');
       } catch (e) {
-        alert('Error restoring backup: ' + e.message);
+        this.showToast('Error restoring backup: ' + e.message, 'error');
       }
     },
 
@@ -13741,7 +12758,7 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
       return doc.screenshots.map((ss, idx) => `
         <div class="screenshot-card" data-id="${ss.id}" data-idx="${idx}" draggable="true">
           <div class="screenshot-drag-handle" title="Drag to reorder">☰</div>
-          <div class="screenshot-thumb-box" onclick="DQD.viewScreenshotModal('${ss.id}')" title="Click to view full size">
+          <div class="screenshot-thumb-box" data-action="view-screenshot" data-id="${this.escapeHtml(ss.id)}" title="Click to view full size">
             <img src="${ss.dataUrl}" alt="${this.escapeHtml(ss.caption || 'Screenshot')}" class="screenshot-thumb-img">
           </div>
           <div>
@@ -13978,188 +12995,7 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
       return md;
     },
 
-    renderNotesHtmlToPdf(pdf, html, margin, startY, contentWidth, pageHeight, primaryRgb, borderSlate, cardBgSlate, bodySlate, mutedSlate) {
-      let y = startY;
-      if (!html) return y;
-
-      const ensureSpace = (neededHeight) => {
-        if (y + neededHeight > pageHeight - 35) {
-          pdf.addPage();
-          y = margin + 25;
-        }
-      };
-
-      const container = document.createElement('div');
-      container.innerHTML = html;
-
-      const children = Array.from(container.children);
-      if (children.length === 0 && container.textContent.trim()) {
-        ensureSpace(20);
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(8);
-        pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-        const lines = pdf.splitTextToSize(container.textContent.trim(), contentWidth);
-        lines.forEach(line => {
-          ensureSpace(12);
-          pdf.text(line, margin, y);
-          y += 11;
-        });
-        return y + 6;
-      }
-
-      for (const el of children) {
-        const tag = el.tagName.toLowerCase();
-        const text = (el.innerText || el.textContent || '').trim();
-        if (!text && tag !== 'hr') continue;
-
-        if (tag === 'h1' || tag === 'h2' || tag === 'h3') {
-          ensureSpace(25);
-          pdf.setFont('helvetica', 'bold');
-          pdf.setFontSize(tag === 'h1' ? 10.5 : (tag === 'h2' ? 9.5 : 8.5));
-          pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-          const lines = pdf.splitTextToSize(text, contentWidth);
-          lines.forEach(l => {
-            ensureSpace(14);
-            pdf.text(l, margin, y);
-            y += tag === 'h1' ? 13 : 11;
-          });
-          y += 3;
-        } else if (el.classList.contains('note-callout') || tag === 'blockquote') {
-          const isWarning = el.classList.contains('note-callout-warning');
-          const isDanger = el.classList.contains('note-callout-danger');
-          const isSuccess = el.classList.contains('note-callout-success');
-
-          const accentColor = isWarning ? [217, 119, 6] : (isDanger ? [220, 38, 38] : (isSuccess ? [16, 185, 129] : primaryRgb));
-          const boxBg = isWarning ? [254, 243, 199] : (isDanger ? [254, 226, 226] : (isSuccess ? [209, 250, 229] : cardBgSlate));
-
-          pdf.setFont('helvetica', 'normal');
-          pdf.setFontSize(7.5);
-          const lines = pdf.splitTextToSize(text, contentWidth - 24);
-          const boxH = Math.max(24, lines.length * 10 + 12);
-
-          ensureSpace(boxH + 8);
-          pdf.setFillColor(boxBg[0], boxBg[1], boxBg[2]);
-          pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-          pdf.roundedRect(margin, y, contentWidth, boxH, 3, 3, 'FD');
-
-          pdf.setFillColor(accentColor[0], accentColor[1], accentColor[2]);
-          pdf.roundedRect(margin, y, 3, boxH, 1, 1, 'F');
-
-          pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-          let lineY = y + 10;
-          lines.forEach(line => {
-            pdf.text(line, margin + 10, lineY);
-            lineY += 10;
-          });
-          y += boxH + 8;
-        } else if (tag === 'ul' || tag === 'ol') {
-          const items = Array.from(el.querySelectorAll('li'));
-          items.forEach((li, idx) => {
-            const liText = (li.innerText || li.textContent || '').trim();
-            if (!liText) return;
-            pdf.setFont('helvetica', 'normal');
-            pdf.setFontSize(7.5);
-            pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-            const bullet = tag === 'ol' ? `${idx + 1}. ` : '• ';
-            const bulletW = pdf.getTextWidth(bullet);
-            const lines = pdf.splitTextToSize(liText, contentWidth - bulletW - 12);
-
-            ensureSpace(lines.length * 10 + 4);
-            pdf.setFont('helvetica', 'bold');
-            pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-            pdf.text(bullet, margin + 6, y);
-            pdf.setFont('helvetica', 'normal');
-            pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-
-            lines.forEach((l, lIdx) => {
-              if (lIdx > 0) ensureSpace(10);
-              pdf.text(l, margin + 6 + bulletW, y);
-              y += 10;
-            });
-            y += 2;
-          });
-          y += 4;
-        } else if (tag === 'table') {
-          const rows = Array.from(el.querySelectorAll('tr'));
-          if (rows.length > 0) {
-            const rowData = rows.map(r => Array.from(r.querySelectorAll('th, td')).map(cell => (cell.innerText || cell.textContent || '').trim()));
-            const colCount = Math.max(...rowData.map(r => r.length), 1);
-            const colWidth = contentWidth / colCount;
-
-            ensureSpace(rowData.length * 16 + 10);
-            rowData.forEach((row, rIdx) => {
-              const isHeader = rIdx === 0 && el.querySelector('th') !== null;
-              const rowH = 15;
-              ensureSpace(rowH + 2);
-
-              if (isHeader) {
-                pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-                pdf.rect(margin, y, contentWidth, rowH, 'F');
-                pdf.setFont('helvetica', 'bold');
-                pdf.setFontSize(7);
-                pdf.setTextColor(255, 255, 255);
-              } else {
-                pdf.setFillColor(rIdx % 2 === 0 ? 255 : cardBgSlate[0], rIdx % 2 === 0 ? 255 : cardBgSlate[1], rIdx % 2 === 0 ? 255 : cardBgSlate[2]);
-                pdf.rect(margin, y, contentWidth, rowH, 'F');
-                pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-                pdf.setLineWidth(0.3);
-                pdf.rect(margin, y, contentWidth, rowH, 'S');
-                pdf.setFont('helvetica', 'normal');
-                pdf.setFontSize(6.8);
-                pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-              }
-
-              row.forEach((cellText, cIdx) => {
-                const cellX = margin + (cIdx * colWidth) + 5;
-                const truncated = pdf.splitTextToSize(cellText, colWidth - 8)[0] || '';
-                pdf.text(truncated, cellX, y + 10);
-              });
-              y += rowH;
-            });
-            y += 8;
-          }
-        } else if (tag === 'pre') {
-          pdf.setFont('courier', 'normal');
-          pdf.setFontSize(6.8);
-          const lines = pdf.splitTextToSize(text, contentWidth - 16);
-          const blockH = lines.length * 9 + 10;
-          ensureSpace(blockH + 6);
-
-          pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-          pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-          pdf.roundedRect(margin, y, contentWidth, blockH, 3, 3, 'FD');
-
-          pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-          let codeY = y + 9;
-          lines.forEach(line => {
-            pdf.text(line, margin + 8, codeY);
-            codeY += 9;
-          });
-          y += blockH + 6;
-        } else if (tag === 'hr') {
-          ensureSpace(8);
-          pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-          pdf.setLineWidth(0.5);
-          pdf.line(margin, y + 3, margin + contentWidth, y + 3);
-          y += 8;
-        } else {
-          pdf.setFont('helvetica', 'normal');
-          pdf.setFontSize(7.5);
-          pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-          const lines = pdf.splitTextToSize(text, contentWidth);
-          lines.forEach(line => {
-            ensureSpace(11);
-            pdf.text(line, margin, y);
-            y += 10;
-          });
-          y += 4;
-        }
-      }
-
-      return y;
-    },
-
-    // SLACK / TEAMS / EMAIL MARKDOWN EXPORTER
+    // renderNotesHtmlToPdf() is provided by pdf-report.js
     // ====================================================================
 
     showShareMarkdownModal(doc) {
@@ -14320,31 +13156,35 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
     exportBatchWorkspacePack() {
       const allUsersMap = this.getAllUserStatistics();
       const allTeams = this.getAllTeams();
+      const pdfBranding = (this.config && this.config.pdfBranding) ? this.config.pdfBranding : null;
 
       const pack = {
         format: "DQD_WORKSPACE_PACKAGE",
-        version: "2.3",
+        version: "3.0",
         exportedAt: new Date().toISOString(),
         metadata: {
-          totalDocuments: this.documents.length,
-          totalRules: this.rules.length,
-          totalTemplates: this.templates.length,
-          totalExecutions: this.executions.length,
-          totalIssues: this.issues.length,
+          totalDocuments: (this.documents || []).length,
+          totalProjects: (this.projects || []).length,
+          totalSqlAssertions: (this.sqlAssertions || []).length,
+          totalTemplates: (this.templates || []).length,
+          totalBreakdowns: (this.breakdowns || []).length,
+          hasPdfBranding: Boolean(pdfBranding),
           teams: allTeams,
           usernames: Object.keys(allUsersMap)
         },
-        documents: this.documents, // contains all complete docs + embedded base64 screenshots
-        rules: this.rules,
-        templates: this.templates,
-        executions: this.executions,
-        issues: this.issues
+        documents: this.documents || [],
+        projects: this.projects || [],
+        sqlAssertions: this.sqlAssertions || [],
+        templates: this.templates || [],
+        breakdowns: this.breakdowns || [],
+        pdfBranding,
+        vocabulary: this.vocabulary || null
       };
 
       const filename = `DQD-WORKSPACE-PACK-${new Date().toISOString().slice(0, 10)}.dqpack`;
       const blob = new Blob([JSON.stringify(pack, null, 2)], { type: 'application/json' });
       this.downloadBlob(blob, filename);
-      this.showToast(`Exported workspace pack: ${this.documents.length} docs, ${this.rules.length} rules, ${this.templates.length} templates`, 'success');
+      this.showToast(`Exported workspace pack v3.0: ${pack.documents.length} docs, ${pack.projects.length} projects, ${pack.sqlAssertions.length} SQL queries, ${pack.templates.length} templates`, 'success');
     },
 
     handleBatchPackImportFile(file) {
@@ -14353,47 +13193,56 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
       reader.onload = async (e) => {
         try {
           const pack = JSON.parse(e.target.result);
-          if (!pack || !pack.documents || !Array.isArray(pack.documents)) {
-            throw new Error('Invalid workspace package format. Must contain a documents array.');
+          if (!pack || (!Array.isArray(pack.documents) && !Array.isArray(pack.projects) && !Array.isArray(pack.sqlAssertions) && !Array.isArray(pack.templates))) {
+            throw new Error('Invalid workspace package format. Must contain documents, projects, sqlAssertions, or templates.');
           }
 
-          const docCount = pack.documents.length;
-          const ruleCount = pack.rules?.length || 0;
-          const issueCount = pack.issues?.length || 0;
+          const docCount = Array.isArray(pack.documents) ? pack.documents.length : 0;
+          const projCount = Array.isArray(pack.projects) ? pack.projects.length : 0;
+          const sqlCount = Array.isArray(pack.sqlAssertions) ? pack.sqlAssertions.length : 0;
+          const tplCount = Array.isArray(pack.templates) ? pack.templates.length : 0;
+          const extras = [];
+          if (pack.pdfBranding) extras.push('PDF Branding');
+          if (pack.vocabulary) extras.push('Vocabulary');
 
           const modalHtml = `
             <div>
               <div style="font-size: 14px; margin-bottom: 12px;">
-                Found valid <strong>DQD Workspace Package (v${pack.version || '2.0'})</strong> containing:
+                Found valid <strong>DQD Workspace Package (v${this.escapeHtml(pack.version || '2.0')})</strong> containing:
               </div>
-              <div class="grid-cols-3" style="margin-bottom: 16px;">
-                <div style="background: var(--surface-alt); padding: 12px; border-radius: 6px; text-align: center;">
-                  <div style="font-size: 20px; font-weight: 700; color: var(--primary-color);">${docCount}</div>
-                  <div style="font-size: 11px; color: var(--text-muted);">Documents (with Screenshots)</div>
+              <div class="grid-cols-4" style="margin-bottom: 14px; gap: 10px;">
+                <div style="background: var(--surface-alt); padding: 10px; border-radius: 6px; text-align: center;">
+                  <div style="font-size: 19px; font-weight: 700; color: var(--primary-color);">${docCount}</div>
+                  <div style="font-size: 11px; color: var(--text-muted);">Documents</div>
                 </div>
-                <div style="background: var(--surface-alt); padding: 12px; border-radius: 6px; text-align: center;">
-                  <div style="font-size: 20px; font-weight: 700; color: var(--status-passed);">${ruleCount}</div>
-                  <div style="font-size: 11px; color: var(--text-muted);">Validation Rules</div>
+                <div style="background: var(--surface-alt); padding: 10px; border-radius: 6px; text-align: center;">
+                  <div style="font-size: 19px; font-weight: 700; color: var(--status-passed);">${projCount}</div>
+                  <div style="font-size: 11px; color: var(--text-muted);">Projects</div>
                 </div>
-                <div style="background: var(--surface-alt); padding: 12px; border-radius: 6px; text-align: center;">
-                  <div style="font-size: 20px; font-weight: 700; color: var(--secondary-color);">${issueCount}</div>
-                  <div style="font-size: 11px; color: var(--text-muted);">Issues & CAPA</div>
+                <div style="background: var(--surface-alt); padding: 10px; border-radius: 6px; text-align: center;">
+                  <div style="font-size: 19px; font-weight: 700; color: #0284c7;">${sqlCount}</div>
+                  <div style="font-size: 11px; color: var(--text-muted);">SQL Library</div>
+                </div>
+                <div style="background: var(--surface-alt); padding: 10px; border-radius: 6px; text-align: center;">
+                  <div style="font-size: 19px; font-weight: 700; color: #d97706;">${tplCount}</div>
+                  <div style="font-size: 11px; color: var(--text-muted);">Templates</div>
                 </div>
               </div>
+              ${extras.length > 0 ? `<div style="margin-bottom:14px;display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--text-muted);">Also includes: ${extras.map(x => `<span class="badge badge-info">${this.escapeHtml(x)}</span>`).join('')}</div>` : ''}
               <div style="font-size: 13px; font-weight: 600; margin-bottom: 8px;">Select Import Mode:</div>
               <div style="display: flex; flex-direction: column; gap: 8px;">
                 <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer;">
                   <input type="radio" name="pack-import-mode" value="merge" checked style="margin-top: 3px;">
                   <div>
                     <strong>Merge with Current Workspace (Recommended)</strong>
-                    <div style="font-size: 11px; color: var(--text-muted);">Adds new documents and updates matching IDs without deleting existing items.</div>
+                    <div style="font-size: 11px; color: var(--text-muted);">Adds new items and updates matching IDs without deleting existing workspace records.</div>
                   </div>
                 </label>
                 <label style="display: flex; align-items: flex-start; gap: 10px; cursor: pointer;">
                   <input type="radio" name="pack-import-mode" value="replace" style="margin-top: 3px;">
                   <div>
                     <strong>Replace Workspace Entirely</strong>
-                    <div style="font-size: 11px; color: var(--text-muted); color: #ef4444;">Deletes all current documents and rules, replacing them with the package data.</div>
+                    <div style="font-size: 11px; color: #ef4444;">Deletes current documents, projects, SQL Library, templates, and breakdowns, replacing them with this package.</div>
                   </div>
                 </label>
               </div>
@@ -14409,38 +13258,65 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
                 this.closeModal();
 
                 if (mode === 'replace') {
-                  await this.dbClear('documents');
-                  await this.dbClear('rules');
-                  this.documents = [];
-                  this.rules = [];
-                }
-
-                // Import documents
-                for (const doc of pack.documents) {
-                  await this.dbPut('documents', doc);
-                  this.learnUniqueValuesFromDoc(doc);
-                  const existingIdx = this.documents.findIndex(d => d.id === doc.id);
-                  if (existingIdx >= 0) {
-                    this.documents[existingIdx] = doc;
-                  } else {
-                    this.documents.push(doc);
+                  for (const [store, key] of [
+                    ['documents', 'documents'],
+                    ['projects', 'projects'],
+                    ['sql_assertions', 'sqlAssertions'],
+                    ['templates', 'templates'],
+                    ['breakdowns', 'breakdowns']
+                  ]) {
+                    await this.dbClear(store);
+                    this[key] = [];
                   }
                 }
 
-                // Import rules
-                if (Array.isArray(pack.rules)) {
-                  for (const rule of pack.rules) {
-                    await this.dbPut('rules', rule);
-                    const rIdx = this.rules.findIndex(r => r.id === rule.id);
-                    if (rIdx >= 0) this.rules[rIdx] = rule;
-                    else this.rules.push(rule);
+                const mergeArr = async (store, arr, key) => {
+                  if (!Array.isArray(arr)) return;
+                  if (!Array.isArray(this[key])) this[key] = [];
+                  for (const item of arr) {
+                    await this.dbPut(store, item);
+                    const idx = this[key].findIndex(x => x.id === item.id);
+                    if (idx >= 0) this[key][idx] = item;
+                    else this[key].push(item);
+                  }
+                };
+
+                await mergeArr('documents', pack.documents, 'documents');
+                if (Array.isArray(pack.documents)) pack.documents.forEach(doc => this.learnUniqueValuesFromDoc?.(doc));
+                await mergeArr('projects', pack.projects, 'projects');
+                await mergeArr('sql_assertions', pack.sqlAssertions, 'sqlAssertions');
+                await mergeArr('templates', pack.templates, 'templates');
+                await mergeArr('breakdowns', pack.breakdowns, 'breakdowns');
+                if (Array.isArray(pack.rules)) await mergeArr('rules', pack.rules, 'rules');
+
+                if (pack.vocabulary && typeof pack.vocabulary === 'object') {
+                  this.vocabulary = this.vocabulary || {};
+                  Object.entries(pack.vocabulary).forEach(([cat, vals]) => {
+                    if (!Array.isArray(vals)) return;
+                    const existing = new Set(Array.isArray(this.vocabulary[cat]) ? this.vocabulary[cat] : []);
+                    vals.forEach(v => { if (v) existing.add(v); });
+                    this.vocabulary[cat] = Array.from(existing);
+                  });
+                  this.saveVocabulary?.();
+                }
+
+                if (pack.pdfBranding && typeof pack.pdfBranding === 'object') {
+                  if (typeof this.savePdfBrandingConfig === 'function') {
+                    this.savePdfBrandingConfig(pack.pdfBranding, { silent: true });
+                  } else {
+                    this.config = this.config || {};
+                    this.config.pdfBranding = pack.pdfBranding;
+                    localStorage.setItem('DQD_CONFIG_OVERRIDE', JSON.stringify(this.config));
                   }
                 }
 
                 this.renderDatalists();
                 this.updateSidebarBadges();
-                this.updateDocumentsTable();
-                this.showToast(`Successfully imported batch package (${docCount} documents)!`, 'success');
+                if (this.currentView === 'documents') this.updateDocumentsTable();
+                else if (this.currentView === 'projects' || this.currentView === 'dashboard' || this.currentView === 'scorecards' || this.currentView === 'action-tracker') {
+                  this.navigateTo(this.currentView);
+                }
+                this.showToast(`Imported package (${docCount} docs, ${projCount} projects, ${sqlCount} SQL, ${tplCount} templates)!`, 'success');
               }
             },
             { label: 'Cancel', className: 'btn-outline', onClick: () => this.closeModal() }
@@ -14753,1435 +13629,7 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
     // 21. PDF EXPORT (EXECUTIVE & TECHNICAL ENTERPRISE LAYOUT)
     // ====================================================================
 
-    generatePdfReport(doc) {
-      if (!window.jspdf || !window.jspdf.jsPDF) {
-        alert('jsPDF library is not loaded');
-        return;
-      }
-
-      const { jsPDF } = window.jspdf;
-      const pdfSettings = this.config.pdf || {};
-      const docProfileKey = (doc && doc.teamProfile) || this.getActiveProfileKey() || 'data_quality';
-      const profile = (this.config && this.config.teamProfiles && this.config.teamProfiles[docProfileKey]) || this.getActiveProfile();
-      const branding = Object.assign({}, (profile && profile.branding) || {}, this.config.branding || {});
-
-      const orientation = pdfSettings.orientation === 'landscape' ? 'landscape' : 'portrait';
-      const pdf = new jsPDF({
-        orientation,
-        unit: 'pt',
-        format: pdfSettings.paperSize || 'a4'
-      });
-
-      // Enable document title display in viewers
-      if (typeof pdf.viewerPreferences === 'function') {
-        try {
-          pdf.viewerPreferences({ DisplayDocTitle: true });
-        } catch (vpErr) {
-          console.warn('Viewer preferences setup skipped:', vpErr);
-        }
-      }
-
-      const pageWidth = pdf.internal.pageSize.getWidth();
-      const pageHeight = pdf.internal.pageSize.getHeight();
-      const margin = 40;
-      const contentWidth = pageWidth - (margin * 2);
-
-      let y = margin;
-
-      // Color utilities & palettes
-      const hexToRgb = (hex, fallback = [31, 78, 121]) => {
-        if (!hex || typeof hex !== 'string') return fallback;
-        hex = hex.replace('#', '');
-        if (hex.length === 3) hex = hex.split('').map(c => c + c).join('');
-        if (hex.length !== 6) return fallback;
-        const num = parseInt(hex, 16);
-        return [(num >> 16) & 255, (num >> 8) & 255, num & 255];
-      };
-
-      const primaryRgb = hexToRgb(branding.primaryColor, [31, 78, 121]);
-      const secondaryRgb = hexToRgb(branding.secondaryColor, [68, 114, 196]);
-      const accentRgb = hexToRgb(branding.accentColor, [0, 166, 166]);
-      const darkSlate = [15, 23, 42];
-      const bodySlate = [51, 65, 85];
-      const mutedSlate = [100, 116, 139];
-      const borderSlate = [226, 232, 240];
-      const cardBgSlate = [248, 250, 252];
-
-      // Outline / Bookmark registration helper
-      const hasOutline = Boolean(pdf.outline && typeof pdf.outline.add === 'function');
-      const addBookmark = (title) => {
-        if (hasOutline) {
-          try {
-            pdf.outline.add(null, title, { pageNumber: pdf.internal.getNumberOfPages() });
-          } catch (e) {
-            console.warn('PDF outline bookmark registration skipped:', e);
-          }
-        }
-      };
-
-      // Helper: Modern Section Header with Vertical Accent Bar & Divider
-      const renderSectionHeader = (number, title, subtitle = '') => {
-        // Generous breathing space and margin from preceding section
-        if (y > margin + 35) {
-          y += 24;
-        }
-
-        // Prevent orphan section headers at page bottom
-        if (y > pageHeight - 135) {
-          pdf.addPage();
-          y = margin + 25;
-        }
-        addBookmark(`${number}. ${title}`);
-
-        // Colored vertical indicator bar
-        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-        pdf.rect(margin, y - 8, 3.5, 14, 'F');
-
-        // Main Title
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(11);
-        pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-        pdf.text(`${number}. ${title.toUpperCase()}`, margin + 9, y + 2.5);
-
-        // Subtitle on right side
-        if (subtitle) {
-          pdf.setFont('helvetica', 'normal');
-          pdf.setFontSize(7.5);
-          pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-          const subW = pdf.getTextWidth(subtitle);
-          pdf.text(subtitle, pageWidth - margin - subW, y + 2);
-        }
-
-        y += 8;
-
-        // Subtle divider rule
-        pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-        pdf.setLineWidth(0.6);
-        pdf.line(margin, y, pageWidth - margin, y);
-        y += 14;
-      };
-
-      // Top Primary Header Brand Bar & Accent Stripe
-      pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.rect(0, 0, pageWidth, 6, 'F');
-      pdf.setFillColor(accentRgb[0], accentRgb[1], accentRgb[2]);
-      pdf.rect(0, 6, pageWidth, 2.5, 'F');
-
-      // Top right corner static size logo
-      const STATIC_LOGO_W = 48;
-      const STATIC_LOGO_H = 48;
-      const logoX = pageWidth - margin - STATIC_LOGO_W;
-      const logoY = margin - 6;
-
-      // Resolve logo image: custom base64 -> sidebar data URL -> HTTP rasterization -> guaranteed embedded base64
-      let logoToDraw = null;
-      if (branding.logoDataUrl && typeof branding.logoDataUrl === 'string' && branding.logoDataUrl.startsWith('data:image/')) {
-        logoToDraw = branding.logoDataUrl;
-      } else if (branding.logoPath && typeof branding.logoPath === 'string' && branding.logoPath.startsWith('data:image/')) {
-        logoToDraw = branding.logoPath;
-      }
-
-      if (!logoToDraw) {
-        try {
-          const logoEl = document.getElementById('sidebar-logo-img');
-          if (logoEl && logoEl.src && logoEl.src.startsWith('data:image/')) {
-            logoToDraw = logoEl.src;
-          }
-        } catch (e) {}
-      }
-
-      if (!logoToDraw) {
-        try {
-          const logoEl = document.getElementById('sidebar-logo-img');
-          if (logoEl && logoEl.complete && logoEl.naturalWidth > 0) {
-            const canvas = document.createElement('canvas');
-            canvas.width = 96;
-            canvas.height = 96;
-            const ctx = canvas.getContext('2d');
-            ctx.drawImage(logoEl, 0, 0, 96, 96);
-            const dataUrl = canvas.toDataURL('image/png');
-            if (dataUrl && dataUrl.startsWith('data:image/png')) {
-              logoToDraw = dataUrl;
-            }
-          }
-        } catch (e) {}
-      }
-
-      // Guaranteed offline embedded logo
-      if (!logoToDraw || !logoToDraw.startsWith('data:image/')) {
-        logoToDraw = window.DQD_DEFAULT_LOGO_BASE64 || this.defaultLogoBase64;
-      }
-      if (!logoToDraw || !logoToDraw.startsWith('data:image/')) {
-        try {
-          const c = document.createElement('canvas');
-          c.width = 128; c.height = 128;
-          const ctx = c.getContext('2d');
-          const grad = ctx.createLinearGradient(0, 0, 128, 128);
-          grad.addColorStop(0, '#0f172a'); grad.addColorStop(1, '#0284c7');
-          ctx.fillStyle = grad;
-          const r = 26;
-          ctx.beginPath();
-          ctx.moveTo(r, 0); ctx.lineTo(128 - r, 0); ctx.quadraticCurveTo(128, 0, 128, r);
-          ctx.lineTo(128, 128 - r); ctx.quadraticCurveTo(128, 128, 128 - r, 128);
-          ctx.lineTo(r, 128); ctx.quadraticCurveTo(0, 128, 0, 128 - r);
-          ctx.lineTo(0, r); ctx.quadraticCurveTo(0, 0, r, 0);
-          ctx.closePath(); ctx.fill();
-          ctx.fillStyle = '#ffffff';
-          ctx.beginPath();
-          ctx.moveTo(36, 24); ctx.lineTo(76, 24); ctx.lineTo(92, 40); ctx.lineTo(92, 102); ctx.lineTo(36, 102); ctx.closePath(); ctx.fill();
-          ctx.fillStyle = '#cbd5e1';
-          ctx.beginPath();
-          ctx.moveTo(76, 24); ctx.lineTo(76, 40); ctx.lineTo(92, 40); ctx.closePath(); ctx.fill();
-          ctx.fillStyle = '#94a3b8';
-          ctx.fillRect(46, 46, 26, 4.5);
-          ctx.fillRect(46, 56, 38, 4.5);
-          ctx.fillRect(46, 66, 38, 4.5);
-          ctx.fillStyle = '#10b981';
-          ctx.beginPath(); ctx.arc(82, 86, 18, 0, Math.PI * 2); ctx.fill();
-          ctx.strokeStyle = '#ffffff'; ctx.lineWidth = 4; ctx.lineCap = 'round'; ctx.lineJoin = 'round';
-          ctx.beginPath(); ctx.moveTo(75, 86); ctx.lineTo(80, 91); ctx.lineTo(89, 81); ctx.stroke();
-          logoToDraw = c.toDataURL('image/png');
-        } catch (e) {}
-      }
-
-      // Draw primary logo on Page 1 (Top right corner framed badge)
-      let logoDrawnSuccess = false;
-      if (logoToDraw) {
-        try {
-          pdf.setFillColor(255, 255, 255);
-          pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-          pdf.roundedRect(logoX - 3, logoY - 3, STATIC_LOGO_W + 6, STATIC_LOGO_H + 6, 3, 3, 'FD');
-          const format = logoToDraw.includes('image/jpeg') ? 'JPEG' : 'PNG';
-          pdf.addImage(logoToDraw, format, logoX, logoY, STATIC_LOGO_W, STATIC_LOGO_H);
-          logoDrawnSuccess = true;
-        } catch (addErr) {
-          console.warn('Could not draw raster logo in PDF:', addErr);
-        }
-      }
-      if (!logoDrawnSuccess) {
-        // Fallback: Crisp modern vector badge with monogram
-        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-        pdf.roundedRect(logoX - 3, logoY - 3, STATIC_LOGO_W + 6, STATIC_LOGO_H + 6, 4, 4, 'F');
-        pdf.setTextColor(255, 255, 255);
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(14);
-        pdf.text('DQD', logoX + (STATIC_LOGO_W / 2), logoY + (STATIC_LOGO_H / 2) + 5, { align: 'center' });
-      }
-
-      // Category Pill / Header Ribbon
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(6.5);
-      const catText = `ENTERPRISE ${(profile.label || 'TECHNICAL SPECIFICATION').toUpperCase()} REPORT`;
-      const catW = pdf.getTextWidth(catText) + 12;
-      pdf.setFillColor(241, 245, 249);
-      pdf.roundedRect(margin, y - 5, catW, 13, 2, 2, 'F');
-      pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.text(catText, margin + 6, y + 4);
-      y += 18;
-
-      // Title (Left side, bounded to avoid overlapping logo)
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(17);
-      pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-      const titleMaxWidth = contentWidth - STATIC_LOGO_W - 24;
-      const splitTitle = pdf.splitTextToSize(doc.title || `${profile.name || 'Technical'} Specification`, titleMaxWidth);
-      pdf.text(splitTitle, margin, y);
-      y += (splitTitle.length * 18);
-
-      // Status & Priority Badges inline
-      const docStatus = doc.status || 'Draft';
-      const docPriority = doc.priority || 'Medium';
-
-      let statusBg = [226, 232, 240];
-      let statusFg = [71, 85, 105];
-      if (docStatus === 'Approved' || docStatus === 'Final') {
-        statusBg = [220, 252, 231];
-        statusFg = [22, 101, 52];
-      } else if (docStatus === 'In Review') {
-        statusBg = [254, 243, 199];
-        statusFg = [146, 64, 14];
-      }
-
-      let priorityBg = [238, 242, 255];
-      let priorityFg = [55, 48, 163];
-      if (docPriority === 'Critical') {
-        priorityBg = [254, 226, 226];
-        priorityFg = [153, 27, 27];
-      } else if (docPriority === 'High') {
-        priorityBg = [255, 237, 213];
-        priorityFg = [194, 65, 12];
-      }
-
-      // Draw status pill
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(7.5);
-      const statusText = `STATUS: ${docStatus.toUpperCase()}`;
-      const statusPillW = pdf.getTextWidth(statusText) + 12;
-      pdf.setFillColor(statusBg[0], statusBg[1], statusBg[2]);
-      pdf.roundedRect(margin, y - 7, statusPillW, 14, 2.5, 2.5, 'F');
-      pdf.setTextColor(statusFg[0], statusFg[1], statusFg[2]);
-      pdf.text(statusText, margin + 6, y + 3);
-
-      // Draw priority pill
-      const priorityText = `PRIORITY: ${docPriority.toUpperCase()}`;
-      const prioPillW = pdf.getTextWidth(priorityText) + 12;
-      const prioX = margin + statusPillW + 8;
-      pdf.setFillColor(priorityBg[0], priorityBg[1], priorityBg[2]);
-      pdf.roundedRect(prioX, y - 7, prioPillW, 14, 2.5, 2.5, 'F');
-      pdf.setTextColor(priorityFg[0], priorityFg[1], priorityFg[2]);
-      pdf.text(priorityText, prioX + 6, y + 3);
-
-      y += 16;
-
-      // SECTION 0: EXECUTIVE COVER PAGE & SPECIFICATION BRIEFING
-      addBookmark('Executive Briefing & Overview');
-
-      // 1. Executive Summary & Objective Card (Page 1)
-      const summaryText = doc.executiveSummary || 'Enterprise specification establishing automated data quality verification criteria, SLAs, and governance controls.';
-      const splitSummary = pdf.splitTextToSize(summaryText, contentWidth - 24);
-      const summaryLineCount = Math.min(splitSummary.length, 3);
-      const summaryCardH = 46 + (summaryLineCount * 11) + (doc.businessObjective ? 14 : 0);
-
-      pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-      pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-      pdf.roundedRect(margin, y, contentWidth, summaryCardH, 4, 4, 'FD');
-
-      // Left vertical accent bar
-      pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.roundedRect(margin, y, 3.5, summaryCardH, 1, 1, 'F');
-
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(7.5);
-      pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.text('EXECUTIVE BRIEFING & BUSINESS CONTEXT', margin + 10, y + 13);
-
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(8.5);
-      pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-      for (let sIdx = 0; sIdx < summaryLineCount; sIdx++) {
-        pdf.text(splitSummary[sIdx] || '', margin + 10, y + 25 + (sIdx * 11));
-      }
-
-      let curSummaryY = y + 25 + (summaryLineCount * 11);
-      if (doc.businessObjective) {
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(7.5);
-        pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-        pdf.text('Strategic Goal: ', margin + 10, curSummaryY + 4);
-
-        pdf.setFont('helvetica', 'normal');
-        pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-        const objSnippet = pdf.splitTextToSize(doc.businessObjective, contentWidth - 85)[0] || '';
-        pdf.text(objSnippet, margin + 70, curSummaryY + 4);
-      }
-
-      y += summaryCardH + 12;
-
-      // 2. Executive KPI Dashboard Strip (4 Hero Metrics)
-      const queries = (doc.sqlQueries && doc.sqlQueries.length > 0) 
-        ? doc.sqlQueries 
-        : (doc.sqlQuery ? [{ id: 'Q-1', title: 'Primary Assertion Query', dialect: doc.sqlDialect || 'Snowflake', query: doc.sqlQuery, notes: doc.sqlNotes || '' }] : []);
-
-      const executions = (doc.executions && doc.executions.length > 0) 
-        ? doc.executions 
-        : (this.executions || []).filter(e => e.docId === doc.id || e.documentId === doc.id);
-      const totalExecs = executions.length;
-      const passedExecs = executions.filter(e => String(e.status).toUpperCase() === 'PASS' || String(e.status).toUpperCase() === 'PASSED').length;
-      const passRateStr = totalExecs > 0 ? `${Math.round((passedExecs / totalExecs) * 100)}% Pass` : (docStatus === 'Approved' ? '100% Passed' : 'Active Draft');
-
-      const docRules = (doc.rules && doc.rules.length > 0)
-        ? doc.rules
-        : (this.rules || []).filter(r => (doc.ruleIds || []).includes(r.id));
-      const rulesCount = docRules.length > 0 ? docRules.length : 1;
-
-      const docIssues = (doc.issues && doc.issues.length > 0) 
-        ? doc.issues 
-        : (this.issues || []).filter(i => i.docId === doc.id || i.documentId === doc.id);
-      const openIssuesCount = docIssues.filter(i => String(i.status).toLowerCase() !== 'resolved' && String(i.status).toLowerCase() !== 'closed').length;
-
-      const cardGap = 8;
-      const numCards = 4;
-      const cardW = (contentWidth - ((numCards - 1) * cardGap)) / numCards;
-      const cardH = 42;
-
-      const kpiCards = [
-        { title: 'QUALITY HEALTH', val: passRateStr, sub: `${totalExecs} Runs Audited`, accent: [16, 185, 129] },
-        { title: 'SERVICE LEVEL (SLA)', val: docPriority.toUpperCase(), sub: doc.executionFrequency || 'Daily at 02:00 UTC', accent: primaryRgb },
-        { title: 'RULES COVERAGE', val: `${rulesCount} Rules`, sub: `${queries.length} SQL Assertions`, accent: secondaryRgb },
-        { title: 'DEFECT TRIAGE', val: `${openIssuesCount} Open`, sub: doc.remediation ? 'Runbook Attached' : 'Zero Open CAPA', accent: openIssuesCount > 0 ? [239, 68, 68] : [16, 185, 129] }
-      ];
-
-      kpiCards.forEach((c, idx) => {
-        const cx = margin + (idx * (cardW + cardGap));
-        pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-        pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-        pdf.roundedRect(cx, y, cardW, cardH, 4, 4, 'FD');
-
-        // Left accent indicator bar
-        pdf.setFillColor(c.accent[0], c.accent[1], c.accent[2]);
-        pdf.roundedRect(cx, y, 3.5, cardH, 1, 1, 'F');
-
-        // Title
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(6.5);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-        pdf.text(c.title, cx + 9, y + 12);
-
-        // Hero value
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(10.5);
-        pdf.setTextColor(c.accent[0], c.accent[1], c.accent[2]);
-        const splitVal = pdf.splitTextToSize(c.val, cardW - 14)[0] || '';
-        pdf.text(splitVal, cx + 9, y + 24.5);
-
-        // Subtitle
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(6.5);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-        const splitSub = pdf.splitTextToSize(c.sub, cardW - 14)[0] || '';
-        pdf.text(splitSub, cx + 9, y + 35);
-      });
-
-      y += cardH + 14;
-
-      // 3. Specification Governance & Lineage Control Matrix (Structured Table)
-      const src = doc.dataSource || {};
-      const metadataMatrix = [
-        ['Specification ID', `${doc.id} (v${doc.version || '1.0'})`, 'Target Business Domain', doc.businessDomain || 'Core Enterprise'],
-        ['Validation Type', doc.validationType || 'Model Validation', 'Execution Frequency / SLA', doc.executionFrequency || 'Daily at 02:00 UTC'],
-        ['Responsible Squad', doc.team || 'General Governance', 'Primary Data Owner', src.dataOwner || doc.owner || 'Enterprise Governance'],
-        ['Target Lineage', `${src.system || 'Warehouse'} (${src.catalog || 'Default'})`, 'Assigned Reviewer', doc.reviewer || 'Lead Data Engineer'],
-        ['Authors / Assignees', (doc.usernames && doc.usernames.length > 0) ? doc.usernames.join(', ') : (doc.owner || 'Unassigned'), 'Last Certified Date', new Date(doc.updatedAt || doc.createdAt).toLocaleDateString()]
-      ];
-
-      pdf.autoTable({
-        startY: y,
-        head: [['Governance Control Attribute', 'Specification Value', 'Enterprise Lineage Field', 'Assigned Authority']],
-        body: metadataMatrix,
-        theme: 'grid',
-        headStyles: { fillColor: primaryRgb, textColor: [255, 255, 255], fontSize: 7.5, fontStyle: 'bold', cellPadding: 4 },
-        styles: { fontSize: 7.5, cellPadding: 3.5, textColor: bodySlate, lineColor: borderSlate, lineWidth: 0.5 },
-        alternateRowStyles: { fillColor: cardBgSlate },
-        columnStyles: {
-          0: { cellWidth: 125, fontStyle: 'bold', textColor: darkSlate },
-          1: { cellWidth: 135 },
-          2: { cellWidth: 125, fontStyle: 'bold', textColor: darkSlate }
-        },
-        margin: { left: margin, right: margin }
-      });
-
-      y = pdf.lastAutoTable.finalY + 12;
-
-      // 4. Specification Section Architecture (Table of Contents Card on Cover)
-      const tocCardH = 68;
-      pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-      pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-      pdf.roundedRect(margin, y, contentWidth, tocCardH, 4, 4, 'FD');
-
-      pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
-      pdf.roundedRect(margin, y, 3.5, tocCardH, 1, 1, 'F');
-
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(7.5);
-      pdf.setTextColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
-      pdf.text('SPECIFICATION DIRECTORY & SECTION ARCHITECTURE', margin + 10, y + 13);
-
-      const section2Name = docProfileKey === 'data_analysis' ? 'Metrics, Dimensions & Analytical Rules'
-        : docProfileKey === 'data_engineering' ? 'Pipeline SLA, Ingestion & Operational Rules'
-        : docProfileKey === 'data_modelling' ? 'Data Architecture, Schema & Entity Rules'
-        : 'Data Quality Rules Catalog (Assertions & Criteria)';
-
-      const section3Name = docProfileKey === 'data_analysis' ? 'Analytical SQL Workbench & Queries'
-        : docProfileKey === 'data_engineering' ? 'Transformation & Ingestion SQL Workbench'
-        : docProfileKey === 'data_modelling' ? 'DDL, Schema & Modeling SQL Workbench'
-        : 'SQL Assertion Workbench & Query Suite';
-
-      const section4Name = docProfileKey === 'data_analysis' ? 'Query Runs, Metric Audits & Results'
-        : docProfileKey === 'data_engineering' ? 'Pipeline Execution Runs & Performance History'
-        : docProfileKey === 'data_modelling' ? 'Schema Validation Runs & DDL Verifications'
-        : 'Verified Execution Evidence (Audits & Results)';
-
-      const section5Name = docProfileKey === 'data_analysis' ? 'Business Insights, Action Items & Issues'
-        : docProfileKey === 'data_engineering' ? 'Incident Remediation Runbooks & Operational Issues'
-        : docProfileKey === 'data_modelling' ? 'Schema Drift, Structural Gaps & Model Issues'
-        : 'Operational Remediation Runbook (CAPA & Defect Triage)';
-
-      const tocLeftCol = [
-        `§ 1. System Lineage & Specification Mappings (${profile.label || 'Architecture'})`,
-        `§ 2. ${section2Name}`,
-        `§ 3. ${section3Name}`
-      ];
-      const tocRightCol = [
-        `§ 4. ${section4Name}`,
-        `§ 5. ${section5Name}`,
-        '§ 6. Governance Sign-off & Digital Certificate'
-      ];
-      if (this.htmlToPlainText(doc.notes)) {
-        tocRightCol.push('§ 7. Notes & Technical Annotations');
-      }
-
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7);
-      pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-
-      const halfW = (contentWidth - 24) / 2;
-      tocLeftCol.forEach((item, tIdx) => {
-        pdf.text(item, margin + 10, y + 27 + (tIdx * 13));
-      });
-      tocRightCol.forEach((item, tIdx) => {
-        pdf.text(item, margin + 10 + halfW, y + 27 + (tIdx * 13));
-      });
-
-      // ====================================================================
-      // START TECHNICAL SECTIONS ON PAGE 2
-      // ====================================================================
-      pdf.addPage();
-      y = margin + 25;
-
-      // Dynamic Aspect Ratio Screenshot Embedder Helper
-      const embedScreenshot = (ss, titlePrefix = '') => {
-        if (!ss || !ss.dataUrl) return;
-        try {
-          let imgProps = null;
-          try {
-            imgProps = pdf.getImageProperties(ss.dataUrl);
-          } catch (pErr) {
-            imgProps = { width: 800, height: 450 };
-          }
-
-          const origW = imgProps.width || 800;
-          const origH = imgProps.height || 450;
-          const aspect = origH / origW;
-
-          let renderW = contentWidth - 16;
-          let renderH = renderW * aspect;
-          const maxImgHeight = 220;
-          if (renderH > maxImgHeight) {
-            renderH = maxImgHeight;
-            renderW = renderH / aspect;
-          }
-
-          const cardFrameW = renderW + 16;
-          const cardFrameH = renderH + 32;
-          const renderX = margin + ((contentWidth - cardFrameW) / 2);
-
-          if (y + cardFrameH + 20 > pageHeight - 35) {
-            pdf.addPage();
-            y = margin + 25;
-          }
-
-          // Visual card container frame
-          pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-          pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-          pdf.roundedRect(renderX, y, cardFrameW, cardFrameH, 4, 4, 'FD');
-
-          // Caption label
-          pdf.setFont('helvetica', 'bold');
-          pdf.setFontSize(8);
-          pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-          const captionStr = `${titlePrefix}${ss.caption || 'Screenshot Evidence'}${ss.relatedQueryId && ss.relatedQueryId !== 'none' ? ` [Query: ${ss.relatedQueryId}]` : ''}`;
-          pdf.text(pdf.splitTextToSize(captionStr, cardFrameW - 20)[0] || '', renderX + 10, y + 14);
-
-          const format = ss.dataUrl.includes('image/png') ? 'PNG' : 'JPEG';
-          pdf.addImage(ss.dataUrl, format, renderX + 8, y + 22, renderW, renderH);
-          y += cardFrameH + 18;
-        } catch (imgErr) {
-          console.warn('Could not add image to PDF:', imgErr);
-        }
-      };
-
-      // Reusable Dark SQL Code Editor Workbench Block for PDF
-      const drawSqlEditorBlock = (qTitle, qDialect, queryStr, badgeRgb = secondaryRgb) => {
-        if (!queryStr || !String(queryStr).trim()) return;
-        const rawLines = String(queryStr).replace(/\r\n/g, '\n').split('\n');
-        const headerBarHeight = 18;
-
-        if (y + headerBarHeight + 30 > pageHeight - 40) {
-          pdf.addPage();
-          y = margin + 25;
-        }
-
-        // Terminal/IDE Chrome Header Bar
-        pdf.setFillColor(30, 41, 59);
-        pdf.roundedRect(margin, y, contentWidth, headerBarHeight, 3, 3, 'F');
-
-        // macOS/Linux style window dots
-        pdf.setFillColor(239, 68, 68); pdf.circle(margin + 10, y + 9, 2.5, 'F');
-        pdf.setFillColor(245, 158, 11); pdf.circle(margin + 17, y + 9, 2.5, 'F');
-        pdf.setFillColor(34, 197, 94); pdf.circle(margin + 24, y + 9, 2.5, 'F');
-
-        // Dialect pill inside header
-        pdf.setFillColor(badgeRgb[0], badgeRgb[1], badgeRgb[2]);
-        pdf.roundedRect(margin + 30, y + 2.5, 65, 13, 2, 2, 'F');
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(7);
-        pdf.setTextColor(255, 255, 255);
-        pdf.text(String(qDialect || 'SQL').slice(0, 14), margin + 34, y + 11.5);
-
-        // Query Title
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(8);
-        pdf.setTextColor(248, 250, 252);
-        const titleSnippet = pdf.splitTextToSize(qTitle, contentWidth - 190)[0] || '';
-        pdf.text(titleSnippet, margin + 102, y + 12);
-
-        // Total line count indicator
-        const linesLabel = `${rawLines.length} line${rawLines.length === 1 ? '' : 's'}`;
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(7);
-        pdf.setTextColor(148, 163, 184);
-        pdf.text(linesLabel, pageWidth - margin - pdf.getTextWidth(linesLabel) - 8, y + 12);
-
-        y += headerBarHeight;
-
-        // Multi-page code line wrapping with line numbers gutter
-        const gutterW = 26;
-        const codeWidth = contentWidth - gutterW - 12;
-        const codeLineH = 10.5;
-
-        const displayLines = [];
-        rawLines.forEach((lStr, lIdx) => {
-          const wrapped = pdf.splitTextToSize(lStr || ' ', codeWidth);
-          if (!wrapped || wrapped.length === 0) {
-            displayLines.push({ num: lIdx + 1, text: '', isCont: false });
-          } else {
-            wrapped.forEach((wStr, wIdx) => {
-              displayLines.push({
-                num: wIdx === 0 ? (lIdx + 1) : '',
-                text: wStr,
-                isCont: wIdx > 0
-              });
-            });
-          }
-        });
-
-        let linePtr = 0;
-        while (linePtr < displayLines.length) {
-          if (y + codeLineH + 16 > pageHeight - 35) {
-            pdf.addPage();
-            y = margin + 25;
-            pdf.setFillColor(30, 41, 59);
-            pdf.rect(margin, y, contentWidth, 13, 'F');
-            pdf.setFont('helvetica', 'italic');
-            pdf.setFontSize(7);
-            pdf.setTextColor(148, 163, 184);
-            pdf.text(`${qTitle} (continued...)`, margin + 8, y + 9.5);
-            y += 13;
-          }
-
-          const availH = (pageHeight - 35) - y;
-          const linesToDraw = Math.min(Math.floor(availH / codeLineH), displayLines.length - linePtr);
-          const chunkH = linesToDraw * codeLineH + 4;
-
-          // Dark code editor body background
-          pdf.setFillColor(15, 23, 42);
-          pdf.rect(margin, y, contentWidth, chunkH, 'F');
-
-          // Gutter divider
-          pdf.setDrawColor(51, 65, 85);
-          pdf.line(margin + gutterW, y, margin + gutterW, y + chunkH);
-
-          for (let i = 0; i < linesToDraw; i++) {
-            const curItem = displayLines[linePtr + i];
-            const curY = y + (i * codeLineH) + 8.5;
-
-            if (curItem.num) {
-              pdf.setFont('courier', 'normal');
-              pdf.setFontSize(6.5);
-              pdf.setTextColor(100, 116, 139);
-              const nStr = String(curItem.num);
-              pdf.text(nStr, margin + gutterW - pdf.getTextWidth(nStr) - 5, curY);
-            }
-
-            pdf.setFont('courier', 'normal');
-            pdf.setFontSize(7.5);
-            pdf.setTextColor(248, 250, 252);
-            pdf.text(curItem.text, margin + gutterW + 6, curY);
-          }
-
-          y += chunkH + 2;
-          linePtr += linesToDraw;
-        }
-
-        y += 16;
-      };
-
-      // SECTION 1: Data Architecture & System Specification
-      renderSectionHeader('1', 'Data Architecture & System Specification', 'System Catalogs, Schemas & Lineage Mappings');
-
-      const srcMeta = [
-        ['Source System', src.system || 'N/A', 'Database / Catalog', src.catalog || 'N/A'],
-        ['Schema', src.schema || 'N/A', 'Target Tables / Views', (src.tables || []).join(', ') || 'N/A'],
-        ['Business Domain', doc.businessDomain || src.domain || 'N/A', 'Data Owner', src.dataOwner || doc.owner || 'N/A'],
-        ['Technical Owner', src.technicalOwner || 'N/A', 'Upstream Dependencies', src.dependencies || 'N/A']
-      ];
-
-      pdf.autoTable({
-        startY: y,
-        head: [['System Attribute', 'Configured Value', 'Governance Field', 'Configured Value']],
-        body: srcMeta,
-        theme: 'grid',
-        headStyles: { fillColor: primaryRgb, textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-        styles: { fontSize: 8, cellPadding: 4.5, textColor: bodySlate },
-        alternateRowStyles: { fillColor: cardBgSlate },
-        margin: { left: margin, right: margin }
-      });
-
-      y = pdf.lastAutoTable.finalY + 18;
-
-      // Source Column Mappings Table
-      if (src.mappings && src.mappings.length > 0) {
-        const mapRows = src.mappings.map(m => [
-          m.sourceCol || 'N/A',
-          m.targetCol || 'N/A',
-          m.dataType || 'VARCHAR',
-          m.rule || 'Direct 1:1',
-          m.nullable || 'YES',
-          m.description || ''
-        ]);
-
-        pdf.autoTable({
-          startY: y,
-          head: [['Source Column', 'Target Column', 'Data Type', 'Transformation Rule', 'Nullable', 'Business Logic Description']],
-          body: mapRows,
-          theme: 'striped',
-          headStyles: { fillColor: secondaryRgb, textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-          styles: { fontSize: 7.5, cellPadding: 4.5, textColor: bodySlate },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          columnStyles: {
-            3: { cellWidth: 100 },
-            5: { cellWidth: 120 }
-          },
-          margin: { left: margin, right: margin }
-        });
-
-        y = pdf.lastAutoTable.finalY + 18;
-      }
-
-      // Dynamic Validation Parameters Table
-      const dynamicFieldsList = (doc.dynamicInputs && doc.dynamicInputs.length > 0)
-        ? doc.dynamicInputs
-        : (doc.dynamicFields || []);
-
-      if (dynamicFieldsList.length > 0) {
-        const dynRows = dynamicFieldsList.map(f => [f.label || f.key || 'Field', f.value || 'N/A']);
-        pdf.autoTable({
-          startY: y,
-          head: [['Dynamic Validation Parameter', 'Specification Value']],
-          body: dynRows,
-          theme: 'striped',
-          headStyles: { fillColor: primaryRgb, textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-          styles: { fontSize: 7.5, cellPadding: 4.5, textColor: bodySlate },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          margin: { left: margin, right: margin }
-        });
-        y = pdf.lastAutoTable.finalY + 18;
-      }
-
-      // Validated dbt Models Table
-      if (doc.validatedModels && doc.validatedModels.length > 0) {
-        const modelRows = doc.validatedModels.map((m, idx) => [
-          `#${idx + 1} ${m.modelName || 'Unnamed'}`,
-          m.upstreamSources || 'N/A',
-          m.grain || 'N/A',
-          m.materialization || 'Table',
-          m.notes || 'Target certified model'
-        ]);
-        pdf.autoTable({
-          startY: y,
-          head: [['Validated dbt Model', 'Upstream Lineage', 'Grain / Unique Key', 'Materialization', 'Governance Notes']],
-          body: modelRows,
-          theme: 'striped',
-          headStyles: { fillColor: secondaryRgb, textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-          styles: { fontSize: 7.5, cellPadding: 4.5, textColor: bodySlate },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          margin: { left: margin, right: margin }
-        });
-        y = pdf.lastAutoTable.finalY + 18;
-      }
-
-      // Validated Physical Tables Table
-      if (doc.validatedTables && doc.validatedTables.length > 0) {
-        const tableRows = doc.validatedTables.map((t, idx) => [
-          `#${idx + 1} ${t.tableName || 'Unnamed'}`,
-          t.schema || 'N/A',
-          t.storageFormat || 'Parquet',
-          t.partitionKeys || 'N/A',
-          t.volume || 'N/A',
-          t.notes || 'Monitored physical entity'
-        ]);
-        pdf.autoTable({
-          startY: y,
-          head: [['Validated Physical Table', 'Catalog / Schema', 'Format', 'Partition Keys', 'Estimated Volume', 'Storage Notes']],
-          body: tableRows,
-          theme: 'striped',
-          headStyles: { fillColor: primaryRgb, textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-          styles: { fontSize: 7.5, cellPadding: 4.5, textColor: bodySlate },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          margin: { left: margin, right: margin }
-        });
-        y = pdf.lastAutoTable.finalY + 18;
-      }
-
-      // Expected vs Actual Result Quality Comparison Callout Boxes
-      if (doc.expectedResult || doc.actualResult) {
-        const boxW = doc.actualResult ? ((contentWidth - 10) / 2) : contentWidth;
-        const boxH = 38;
-        if (y + boxH + 10 > pageHeight - 40) { pdf.addPage(); y = margin + 25; }
-
-        if (doc.expectedResult) {
-          pdf.setFillColor(239, 246, 255);
-          pdf.setDrawColor(191, 219, 254);
-          pdf.roundedRect(margin, y, boxW, boxH, 3, 3, 'FD');
-          pdf.setFillColor(59, 130, 246);
-          pdf.roundedRect(margin, y, 3.5, boxH, 1, 1, 'F');
-
-          pdf.setFont('helvetica', 'bold');
-          pdf.setFontSize(7.5);
-          pdf.setTextColor(30, 64, 175);
-          pdf.text('EXPECTED QUALITY STANDARD', margin + 9, y + 12);
-
-          pdf.setFont('helvetica', 'normal');
-          pdf.setFontSize(8);
-          pdf.setTextColor(30, 58, 138);
-          const splitExp = pdf.splitTextToSize(doc.expectedResult, boxW - 18);
-          pdf.text(splitExp.slice(0, 2), margin + 9, y + 24);
-        }
-
-        if (doc.actualResult) {
-          const actX = margin + boxW + 10;
-          pdf.setFillColor(240, 253, 244);
-          pdf.setDrawColor(187, 247, 208);
-          pdf.roundedRect(actX, y, boxW, boxH, 3, 3, 'FD');
-          pdf.setFillColor(34, 197, 94);
-          pdf.roundedRect(actX, y, 3.5, boxH, 1, 1, 'F');
-
-          pdf.setFont('helvetica', 'bold');
-          pdf.setFontSize(7.5);
-          pdf.setTextColor(22, 101, 52);
-          pdf.text('ACTUAL AUDIT VERIFICATION', actX + 9, y + 12);
-
-          pdf.setFont('helvetica', 'normal');
-          pdf.setFontSize(8);
-          pdf.setTextColor(20, 83, 45);
-          const splitAct = pdf.splitTextToSize(doc.actualResult, boxW - 18);
-          pdf.text(splitAct.slice(0, 2), actX + 9, y + 24);
-        }
-
-        y += boxH + 20;
-      }
-
-      // SECTION 2: Data Quality Validation Rules Catalog
-      let effectiveRules = (doc.rules && Array.isArray(doc.rules) && doc.rules.length > 0)
-        ? doc.rules
-        : ((this.rules || []).filter(r => (doc.ruleIds || []).includes(r.id)));
-
-      if (!effectiveRules || effectiveRules.length === 0) {
-        // Synthesize baseline specification rule from document metadata & assertions
-        effectiveRules = [
-          {
-            id: 'RULE-01',
-            name: `${doc.title || 'Target Entity'} Verification`,
-            dimension: 'Validity & Completeness',
-            severity: doc.priority || 'Critical',
-            expectedResult: doc.expectedResult || '0 defect records (100% Pass)',
-            threshold: doc.threshold || '0',
-            description: doc.executiveSummary || 'Verifies data conformance and schema integrity according to specification.',
-            sql: (queries[0] && queries[0].query) ? queries[0].query.slice(0, 90).replace(/\s+/g, ' ') + '...' : 'Executable assertion logic defined in SQL Workbench.'
-          }
-        ];
-      }
-
-      renderSectionHeader('2', section2Name, `${effectiveRules.length} ${effectiveRules.length === 1 ? 'Defined Item' : 'Defined Items'}`);
-
-      const rulesData = effectiveRules.map(r => [
-        r.id || 'RULE',
-        r.name || 'Unnamed',
-        r.dimension || 'Validity',
-        r.severity || 'Medium',
-        r.expectedResult || '0 defect rows',
-        r.threshold || '0'
-      ]);
-
-      pdf.autoTable({
-        startY: y,
-        head: [['Rule ID', 'Rule Name / Assertion Target', 'Dimension', 'Severity', 'Expected Result', 'Threshold']],
-        body: rulesData,
-        theme: 'striped',
-        headStyles: { fillColor: primaryRgb, textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-        styles: { fontSize: 8, cellPadding: 4, textColor: bodySlate },
-        alternateRowStyles: { fillColor: cardBgSlate },
-        didParseCell: (data) => {
-          if (data.section === 'body' && data.column.index === 3) {
-            const sev = String(data.cell.raw).toLowerCase();
-            if (sev === 'critical') {
-              data.cell.styles.textColor = [153, 27, 27];
-              data.cell.styles.fillColor = [254, 226, 226];
-              data.cell.styles.fontStyle = 'bold';
-            } else if (sev === 'high') {
-              data.cell.styles.textColor = [194, 65, 12];
-              data.cell.styles.fillColor = [255, 237, 213];
-              data.cell.styles.fontStyle = 'bold';
-            } else if (sev === 'medium') {
-              data.cell.styles.textColor = [133, 77, 14];
-              data.cell.styles.fillColor = [254, 243, 199];
-            }
-          }
-        },
-        margin: { left: margin, right: margin }
-      });
-      y = pdf.lastAutoTable.finalY + 18;
-
-      // Detailed Rule Logic & SQL Expressions Table
-      const rulesWithDetails = effectiveRules.filter(r => r.description || r.sql);
-      if (rulesWithDetails.length > 0) {
-        const detailRows = rulesWithDetails.map(r => [
-          r.id,
-          r.dimension || 'Validity',
-          r.description || 'Validates conformance to specification.',
-          r.sql ? r.sql.trim() : 'Defined in primary assertion query.'
-        ]);
-
-        pdf.autoTable({
-          startY: y,
-          head: [['Rule ID', 'Dimension', 'Detailed Specification Description', 'Rule Assertion Logic / SQL Expression']],
-          body: detailRows,
-          theme: 'grid',
-          headStyles: { fillColor: secondaryRgb, textColor: [255, 255, 255], fontSize: 7.5, fontStyle: 'bold' },
-          styles: { fontSize: 7, cellPadding: 4, textColor: bodySlate },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          columnStyles: {
-            0: { cellWidth: 70, fontStyle: 'bold' },
-            1: { cellWidth: 65 },
-            2: { cellWidth: 150 },
-            3: { font: 'courier' }
-          },
-          margin: { left: margin, right: margin }
-        });
-        y = pdf.lastAutoTable.finalY + 22;
-      }
-
-      // SECTION 3: SQL Assertion Code & Workbench
-      renderSectionHeader('3', section3Name, `${queries.length} ${queries.length === 1 ? 'Query' : 'Queries'}`);
-
-      queries.forEach((qObj, qIdx) => {
-        if (!qObj.query && !qObj.notes) return;
-        if (y > pageHeight - 90) { pdf.addPage(); y = margin + 25; }
-
-        const qTitle = `${queries.length > 1 ? `Query #${qIdx + 1}: ` : ''}${qObj.title || 'SQL Assertion'}`;
-        const qDialect = qObj.dialect || doc.sqlDialect || 'Snowflake';
-
-        if (qObj.notes) {
-          pdf.setFont('helvetica', 'italic');
-          pdf.setFontSize(8);
-          pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-          pdf.text(`Purpose / Audit Note: ${qObj.notes}`, margin, y);
-          y += 14;
-        }
-
-        if (qObj.query) {
-          drawSqlEditorBlock(qTitle, qDialect, qObj.query, secondaryRgb);
-        }
-
-        // Screenshots linked under this query
-        (doc.screenshots || []).filter(s => s.placement === 'under_query' && (s.relatedQueryId === qObj.id || s.relatedQueryId === 'all')).forEach(ss => {
-          embedScreenshot(ss);
-        });
-      });
-
-      // SECTION 4: Verified Test Executions & Quality Results
-      renderSectionHeader('4', section4Name, `${executions.length} Run Audits`);
-
-      if (executions.length > 0) {
-        // Render off-screen defect volume trend chart via Chart.js
-        if (window.Chart) {
-          try {
-            const chartCanvas = document.createElement('canvas');
-            chartCanvas.width = 540;
-            chartCanvas.height = 130;
-            const ctx = chartCanvas.getContext('2d');
-
-            const recentRuns = executions.slice(-8);
-            const chartLabels = recentRuns.map((e, i) => {
-              const d = new Date(e.timestamp);
-              return isNaN(d.getTime()) ? `#${i + 1}` : `${d.getMonth() + 1}/${d.getDate()}`;
-            });
-            const defectData = recentRuns.map(e => Number(e.failedRecords || 0));
-
-            const chartInstance = new Chart(ctx, {
-              type: 'bar',
-              data: {
-                labels: chartLabels,
-                datasets: [{
-                  label: 'Defect Rows',
-                  data: defectData,
-                  backgroundColor: 'rgba(239, 68, 68, 0.75)',
-                  borderColor: 'rgba(239, 68, 68, 1)',
-                  borderWidth: 1,
-                  borderRadius: 3
-                }]
-              },
-              options: {
-                animation: false,
-                responsive: false,
-                devicePixelRatio: 2,
-                plugins: {
-                  legend: { display: false },
-                  title: {
-                    display: true,
-                    text: 'Automated Audit History: Defect Volume Across Recent Execution Runs',
-                    font: { size: 9, weight: 'bold' },
-                    color: '#334155',
-                    padding: { bottom: 6 }
-                  }
-                },
-                scales: {
-                  x: { grid: { display: false }, ticks: { font: { size: 7.5 }, color: '#64748B' } },
-                  y: { beginAtZero: true, grid: { color: 'rgba(226, 232, 240, 0.6)' }, ticks: { font: { size: 7.5 }, color: '#64748B', precision: 0 } }
-                }
-              }
-            });
-
-            const chartImg = chartCanvas.toDataURL('image/png');
-            chartInstance.destroy();
-
-            const chartW = contentWidth;
-            const chartH = 75;
-            if (y + chartH + 20 > pageHeight - 35) { pdf.addPage(); y = margin + 25; }
-            pdf.addImage(chartImg, 'PNG', margin, y, chartW, chartH);
-            y += chartH + 16;
-          } catch (chartErr) {
-            console.warn('Offscreen Chart.js render skipped:', chartErr);
-          }
-        }
-
-        const execData = executions.map(e => [
-          new Date(e.timestamp).toLocaleDateString(),
-          e.ruleId || 'RULE-DQ-001',
-          e.environment || 'PROD',
-          e.status || 'PASS',
-          (e.totalRecords || 0).toLocaleString(),
-          (e.passedRecords || 0).toLocaleString(),
-          (e.failedRecords || 0).toLocaleString(),
-          e.failurePercentage ? e.failurePercentage + '%' : '0.0%'
-        ]);
-
-        pdf.autoTable({
-          startY: y,
-          head: [['Audit Date', 'Rule ID', 'Environment', 'Audit Status', 'Total Records', 'Passed Records', 'Defects', 'Defect %']],
-          body: execData,
-          theme: 'striped',
-          headStyles: { fillColor: primaryRgb, textColor: [255, 255, 255], fontSize: 7.8, fontStyle: 'bold' },
-          styles: { fontSize: 7.5, cellPadding: 4, textColor: bodySlate },
-          columnStyles: {
-            0: { cellWidth: 55 },
-            1: { cellWidth: 70, fontStyle: 'bold' },
-            2: { cellWidth: 40 },
-            3: { cellWidth: 55, halign: 'center' },
-            4: { halign: 'right' },
-            5: { halign: 'right' },
-            6: { halign: 'right' },
-            7: { halign: 'right' }
-          },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          didParseCell: (data) => {
-            if (data.section === 'body' && data.column.index === 3) {
-              const st = String(data.cell.raw).toUpperCase();
-              if (st === 'PASS' || st === 'PASSED') {
-                data.cell.styles.fillColor = [220, 252, 231];
-                data.cell.styles.textColor = [22, 101, 52];
-                data.cell.styles.fontStyle = 'bold';
-              } else if (st === 'FAIL' || st === 'FAILED') {
-                data.cell.styles.fillColor = [254, 226, 226];
-                data.cell.styles.textColor = [153, 27, 27];
-                data.cell.styles.fontStyle = 'bold';
-              } else if (st === 'WARNING') {
-                data.cell.styles.fillColor = [254, 243, 199];
-                data.cell.styles.textColor = [146, 64, 14];
-                data.cell.styles.fontStyle = 'bold';
-              }
-            }
-          },
-          margin: { left: margin, right: margin }
-        });
-        y = pdf.lastAutoTable.finalY + 16;
-
-        // Render each Execution Evidence / Query as an authentic SQL query workbench editor block
-        executions.forEach((e, idx) => {
-          if (e.evidence && String(e.evidence).trim()) {
-            const isFailed = (e.status === 'FAIL' || e.status === 'FAILED');
-            const statusBadgeRgb = isFailed ? [220, 38, 38] : primaryRgb;
-            const title = `Execution Evidence / Query: ${e.ruleId || `Run #${idx + 1}`} (${e.environment || 'PROD'} • ${e.status || 'PASSED'})`;
-            drawSqlEditorBlock(title, e.dialect || doc.sqlDialect || 'SQL', e.evidence, statusBadgeRgb);
-          }
-        });
-      } else {
-        pdf.setFont('helvetica', 'italic');
-        pdf.setFontSize(7.5);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-        pdf.text('No historical test execution runs or DDL verification logs recorded yet for this specification.', margin, y);
-        y += 18;
-      }
-
-      // SECTION 5: Operational Remediation Runbook & Issues
-      renderSectionHeader('5', section5Name, `${docIssues.length} Linked Items`);
-
-      if (doc.remediation) {
-        const remH = 38;
-        pdf.setFillColor(255, 251, 235);
-        pdf.setDrawColor(253, 230, 138);
-        pdf.roundedRect(margin, y, contentWidth, remH, 3, 3, 'FD');
-        pdf.setFillColor(245, 158, 11);
-        pdf.roundedRect(margin, y, 3.5, remH, 1, 1, 'F');
-
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(8);
-        pdf.setTextColor(146, 64, 14);
-        pdf.text('OPERATIONAL REMEDIATION RUNBOOK PROTOCOL', margin + 10, y + 12);
-
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(8);
-        pdf.setTextColor(120, 53, 15);
-        const splitRem = pdf.splitTextToSize(doc.remediation, contentWidth - 22);
-        pdf.text(splitRem.slice(0, 2), margin + 10, y + 24);
-
-        y += remH + 18;
-      } else {
-        const remH = 32;
-        pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-        pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-        pdf.roundedRect(margin, y, contentWidth, remH, 3, 3, 'FD');
-        pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
-        pdf.roundedRect(margin, y, 3.5, remH, 1, 1, 'F');
-
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(7.5);
-        pdf.setTextColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
-        pdf.text('STANDARD OPERATIONAL REMEDIATION PROTOCOL', margin + 10, y + 11);
-
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(7);
-        pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-        pdf.text('Upon assertion breach or threshold defect, on-call data engineers must be paged, quarantine downstream ETL pipelines, and initiate root-cause triage.', margin + 10, y + 22);
-        y += remH + 16;
-      }
-
-      if (docIssues.length > 0) {
-        const issueRows = docIssues.map(iss => [
-          iss.id || 'ISS',
-          iss.title || 'Untitled Defect',
-          iss.severity || 'Medium',
-          iss.status || 'Open',
-          iss.owner || 'Unassigned',
-          iss.deadline || 'N/A',
-          iss.rootCause || 'Under triage'
-        ]);
-
-        pdf.autoTable({
-          startY: y,
-          head: [['Issue ID', 'Defect Title', 'Severity', 'Status', 'Remediation Owner', 'Target SLA', 'Root Cause Analysis']],
-          body: issueRows,
-          theme: 'grid',
-          headStyles: { fillColor: primaryRgb, textColor: [255, 255, 255], fontSize: 7.5, fontStyle: 'bold' },
-          styles: { fontSize: 7.5, cellPadding: 4, textColor: bodySlate },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          didParseCell: (data) => {
-            if (data.section === 'body') {
-              if (data.column.index === 2) {
-                const s = String(data.cell.raw).toLowerCase();
-                if (s === 'critical' || s === 'high') {
-                  data.cell.styles.textColor = [153, 27, 27];
-                  data.cell.styles.fontStyle = 'bold';
-                }
-              }
-              if (data.column.index === 3) {
-                const st = String(data.cell.raw).toLowerCase();
-                if (st === 'resolved' || st === 'closed') {
-                  data.cell.styles.textColor = [22, 101, 52];
-                  data.cell.styles.fillColor = [220, 252, 231];
-                } else {
-                  data.cell.styles.textColor = [146, 64, 14];
-                  data.cell.styles.fillColor = [254, 243, 199];
-                }
-              }
-            }
-          },
-          margin: { left: margin, right: margin }
-        });
-        y = pdf.lastAutoTable.finalY + 22;
-      } else {
-        const noIssH = 26;
-        pdf.setFillColor(240, 253, 244);
-        pdf.setDrawColor(187, 247, 208);
-        pdf.roundedRect(margin, y, contentWidth, noIssH, 3, 3, 'FD');
-        pdf.setFillColor(34, 197, 94);
-        pdf.roundedRect(margin, y, 3.5, noIssH, 1, 1, 'F');
-
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(7.5);
-        pdf.setTextColor(22, 101, 52);
-        pdf.text('ZERO ACTIVE DEFECT ISSUES', margin + 10, y + 11);
-
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(7);
-        pdf.setTextColor(20, 83, 45);
-        pdf.text('All assertion criteria are within expected parameters. No CAPA corrective action tickets are currently open.', margin + 10, y + 20);
-        y += noIssH + 22;
-      }
-
-      // SECTION 6: Governance, Revision History & Sign-Off Approvals
-      renderSectionHeader('6', 'Governance, Revision History & Sign-Off Approvals', 'Formal Traceability');
-
-      const effectiveHistory = (doc.versionHistory && doc.versionHistory.length > 0)
-        ? doc.versionHistory
-        : [{
-            version: doc.version || '1.0',
-            timestamp: doc.updatedAt || doc.createdAt || new Date().toISOString(),
-            author: (doc.usernames && doc.usernames[0]) || doc.owner || 'Lead Author',
-            summary: 'Initial specification baseline & validation rules definition'
-          }];
-
-      if (pdfSettings.includeRevisionHistory !== false) {
-        const revData = effectiveHistory.map(v => [
-          `v${v.version || '1.0'}`,
-          v.timestamp ? new Date(v.timestamp).toLocaleDateString() : 'N/A',
-          v.author || v.changedBy || 'System',
-          v.summary || v.notes || 'Document update and assertion snapshot'
-        ]);
-
-        pdf.autoTable({
-          startY: y,
-          head: [['Version', 'Snapshot Date', 'Author / Modifier', 'Change Summary & Release Notes']],
-          body: revData,
-          theme: 'striped',
-          headStyles: { fillColor: secondaryRgb, textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-          styles: { fontSize: 7.5, cellPadding: 4.5, textColor: bodySlate },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          columnStyles: { 0: { cellWidth: 55, fontStyle: 'bold' }, 1: { cellWidth: 75 }, 2: { cellWidth: 100 } },
-          margin: { left: margin, right: margin }
-        });
-        y = pdf.lastAutoTable.finalY + 18;
-      }
-
-      // Formal Sign-Off Approvals Table
-      if (doc.approvals && doc.approvals.length > 0) {
-        const appData = doc.approvals.map(a => [
-          a.timestamp ? new Date(a.timestamp).toLocaleDateString() : 'Pending',
-          a.reviewer || 'Governance Authority',
-          a.status || 'Pending',
-          a.comments || 'Enterprise data governance review.'
-        ]);
-
-        pdf.autoTable({
-          startY: y,
-          head: [['Sign-off Date', 'Reviewer / Authority', 'Governance Decision', 'Review Comments']],
-          body: appData,
-          theme: 'grid',
-          headStyles: { fillColor: primaryRgb, textColor: [255, 255, 255], fontSize: 8, fontStyle: 'bold' },
-          styles: { fontSize: 8, cellPadding: 4.5, textColor: bodySlate },
-          alternateRowStyles: { fillColor: cardBgSlate },
-          didParseCell: (data) => {
-            if (data.section === 'body' && data.column.index === 2) {
-              const dec = String(data.cell.raw).toLowerCase();
-              if (dec.includes('approved')) {
-                data.cell.styles.textColor = [22, 101, 52];
-                data.cell.styles.fillColor = [220, 252, 231];
-                data.cell.styles.fontStyle = 'bold';
-              } else if (dec.includes('reject')) {
-                data.cell.styles.textColor = [153, 27, 27];
-                data.cell.styles.fillColor = [254, 226, 226];
-                data.cell.styles.fontStyle = 'bold';
-              } else {
-                data.cell.styles.textColor = [30, 64, 175];
-                data.cell.styles.fillColor = [239, 246, 255];
-                data.cell.styles.fontStyle = 'bold';
-              }
-            }
-          },
-          margin: { left: margin, right: margin }
-        });
-        y = pdf.lastAutoTable.finalY + 22;
-      } else {
-        pdf.setFont('helvetica', 'italic');
-        pdf.setFontSize(7.5);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-        pdf.text('No formal sign-off approvals recorded yet. Approvals can be submitted via Document Review.', margin, y);
-        y += 18;
-      }
-
-      // SECTION 7: Official Governance & Sign-Off Certification Block
-      const certBoxH = 46;
-      if (y + certBoxH + 20 > pageHeight - 35) { pdf.addPage(); y = margin + 25; }
-
-      pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-      pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-      pdf.roundedRect(margin, y, contentWidth, certBoxH, 4, 4, 'FD');
-
-      // Top colored accent border on certificate
-      pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.roundedRect(margin, y, contentWidth, 3, 1, 1, 'F');
-
-      // Certificate header
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(8);
-      pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.text('OFFICIAL DATA GOVERNANCE RECORD & AUDIT APPROVAL', margin + 10, y + 14);
-
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.5);
-      pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-      pdf.text(`Certified By: ${this.currentUser || (doc.usernames && doc.usernames[0]) || doc.owner || 'Lead Data Governance Officer'}`, margin + 10, y + 26);
-      pdf.text(`Audit Timestamp: ${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC  •  Status: ${docStatus.toUpperCase()}  •  Version: ${doc.version || '1.0'}`, margin + 10, y + 37);
-
-      y += certBoxH + 22;
-
-      // SECTION 8: Documentation Notes & Technical Annotations (if present)
-      const docNotesPlain = this.htmlToPlainText(doc.notes);
-      if (docNotesPlain) {
-        if (y > pageHeight - 160) {
-          pdf.addPage();
-          y = margin + 25;
-        }
-        renderSectionHeader('07', 'Documentation Notes & Technical Annotations', 'Operational guidelines, runbook caveats & engineering observations');
-        y = this.renderNotesHtmlToPdf(pdf, doc.notes, margin, y, contentWidth, pageHeight, primaryRgb, borderSlate, cardBgSlate, bodySlate, mutedSlate);
-        y += 18;
-      }
-
-      // APPENDIX: Visual Screenshot Evidence
-      const appendixScreenshots = (doc.screenshots || []).filter(s => s.placement === 'appendix' || (!s.placement));
-      if (appendixScreenshots.length > 0) {
-        if (y > pageHeight - 160) {
-          pdf.addPage();
-          y = margin + 25;
-        }
-        renderSectionHeader('App', 'Visual Screenshot Evidence Appendix', `${appendixScreenshots.length} Supporting Artifacts`);
-        appendixScreenshots.forEach((ss, idx) => {
-          embedScreenshot(ss, `Evidence #${idx + 1}: `);
-        });
-      }
-
-      // AUTHOR & USER CONTACT SIGN-OFF BLOCK
-      // Displayed at the end of generated documents if any value (username, useremail, userphone) is provided
-      const uContact = this.getUserInfo(doc);
-      const hasUserContact = Boolean(uContact && (uContact.username || uContact.useremail || uContact.userphone));
-      if (hasUserContact) {
-        const contactBoxH = 34;
-        if (y + contactBoxH + 20 > pageHeight - 35) {
-          pdf.addPage();
-          y = margin + 25;
-        }
-
-        pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-        pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-        pdf.roundedRect(margin, y, contentWidth, contactBoxH, 4, 4, 'FD');
-
-        // Top accent line
-        pdf.setFillColor(accentRgb[0], accentRgb[1], accentRgb[2]);
-        pdf.roundedRect(margin, y, contentWidth, 2.5, 1, 1, 'F');
-
-        // Header
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(8);
-        pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-        pdf.text('DOCUMENT AUTHOR & CONTACT DETAILS', margin + 10, y + 12);
-
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(7.5);
-        pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-
-        const contactDetails = [];
-        if (uContact.username) contactDetails.push(`Author: ${uContact.username}`);
-        if (uContact.useremail) contactDetails.push(`Email: ${uContact.useremail}`);
-        if (uContact.userphone) contactDetails.push(`Phone: ${uContact.userphone}`);
-
-        pdf.text(contactDetails.join('   •   '), margin + 10, y + 21);
-
-        pdf.setFontSize(6.5);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-        pdf.text('Direct inquiries regarding this validation specification to the author contact details above.', margin + 10, y + 28);
-
-        y += contactBoxH + 22;
-      }
-
-      // Clean up any trailing blank pages
-      while (pdf.internal.getNumberOfPages() > 1) {
-        const lastPageNum = pdf.internal.getNumberOfPages();
-        const pageData = pdf.internal.pages[lastPageNum];
-        const hasContent = Array.isArray(pageData) && pageData.some(entry => {
-          if (typeof entry !== 'string') return false;
-          return /\b(Tj|TJ|re|f|S|B|Do)\b/.test(entry) || entry.includes('Tj') || entry.includes('re') || entry.includes('Do');
-        });
-        if (!hasContent) {
-          pdf.deletePage(lastPageNum);
-        } else {
-          break;
-        }
-      }
-
-      // Running Headers, Watermark & Page Footers
-      const totalPages = pdf.internal.getNumberOfPages();
-      for (let i = 1; i <= totalPages; i++) {
-        pdf.setPage(i);
-
-        // Watermark: disabled per user request to keep document clean and free of "FOR REVIEW ONLY" watermark
-        // (Clean presentation across all pages)
-
-        // Running Header on Pages 2+
-        if (i > 1) {
-          // Top mini accent line
-          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-          pdf.rect(0, 0, pageWidth, 2.5, 'F');
-
-          let headerLeftX = margin;
-          if (logoToDraw) {
-            try {
-              const format = logoToDraw.includes('image/jpeg') ? 'JPEG' : 'PNG';
-              pdf.addImage(logoToDraw, format, margin, 12, 12, 12);
-              headerLeftX += 16;
-            } catch (e) {}
-          }
-
-          pdf.setFont('helvetica', 'normal');
-          pdf.setFontSize(7.5);
-          pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-          const headerLeft = `Doc ID: ${doc.id}  •  ${doc.title || `${profile.name || 'Technical'} Specification`} (v${doc.version || '1.0'})`;
-          pdf.text(pdf.splitTextToSize(headerLeft, contentWidth - 170)[0] || '', headerLeftX, 21.5);
-
-          const headerRight = `CONFIDENTIAL  •  ${docStatus.toUpperCase()}`;
-          pdf.setFont('helvetica', 'bold');
-          pdf.setFontSize(7);
-          pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-          pdf.text(headerRight, pageWidth - margin - pdf.getTextWidth(headerRight), 21.5);
-
-          pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-          pdf.setLineWidth(0.5);
-          pdf.line(margin, 26, pageWidth - margin, 26);
-        }
-
-        // Running Footer across all pages
-        pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-        pdf.setLineWidth(0.5);
-        pdf.line(margin, pageHeight - 24, pageWidth - margin, pageHeight - 24);
-
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(7);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-
-        const footerNote = branding.footerText || (profile.branding && profile.branding.footerText) || `${profile.name || 'Data'} Documenter  •  Enterprise Specification  •  Internal Confidential`;
-        pdf.text(footerNote, margin, pageHeight - 13);
-
-        if (branding.showPageNumbers !== false) {
-          const pageStr = `Page ${i} of ${totalPages}`;
-          pdf.setFont('helvetica', 'bold');
-          pdf.setFontSize(7);
-          pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-          pdf.text(pageStr, pageWidth - margin - pdf.getTextWidth(pageStr), pageHeight - 13);
-        }
-      }
-
-      pdf.save(`DQD-${doc.id}-${new Date().toISOString().slice(0, 10)}.pdf`);
-      this.showToast('Enterprise PDF Report generated and downloaded', 'success');
-    },
+    // generatePdfReport() is provided by pdf-report.js
 
     // ====================================================================
     // 22. MODAL & TOAST UTILITIES
@@ -16203,10 +13651,11 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
 
       buttons.forEach(btn => {
         const b = document.createElement('button');
-        b.className = `btn ${btn.class || 'btn-outline'} btn-sm`;
+        b.className = `btn ${btn.class || btn.className || 'btn-outline'} btn-sm`;
         if (btn.id) b.id = btn.id;
         b.textContent = btn.label;
-        b.onclick = btn.action;
+        const handler = btn.action || btn.onClick;
+        if (typeof handler === 'function') b.onclick = handler;
         footer.appendChild(b);
       });
 

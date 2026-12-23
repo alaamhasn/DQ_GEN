@@ -80,31 +80,6 @@
     }
   },
   {
-    "id": "feat-rules",
-    "title": "Validation Rules Catalog",
-    "category": "System Features",
-    "type": "feature",
-    "view": "rules",
-    "description": "Enterprise catalog of validation rules categorized by dimensions (Completeness, Uniqueness, Validity, Consistency, Accuracy, Timeliness).",
-    "filePath": "samples/sample_rules.csv",
-    "fileType": "csv",
-    "keywords": [
-      "rules", "validation rules", "rule catalog", "completeness", "uniqueness",
-      "validity", "consistency", "accuracy", "timeliness", "severity",
-      "critical rules", "import rules", "export rules", "dimensions"
-    ],
-    "viewAction": {
-      "type": "navigate",
-      "target": "rules",
-      "label": "View Rules Catalog"
-    },
-    "downloadAction": {
-      "type": "export_rules_csv",
-      "filename": "dqd-rules-catalog.csv",
-      "label": "Export Rules CSV"
-    }
-  },
-  {
     "id": "feat-sql-library",
     "title": "SQL Assertion Library",
     "category": "System Features",
@@ -128,49 +103,6 @@
       "url": "sql_assertions.json",
       "filename": "sql_assertions.json",
       "label": "Download sql_assertions.json"
-    }
-  },
-  {
-    "id": "feat-executions",
-    "title": "Test Execution Logs & Defect Measurements",
-    "category": "System Features",
-    "type": "feature",
-    "view": "executions",
-    "description": "Auditable log of executed automated test runs, passed/failed record volumes, defect percentages, and verification evidence.",
-    "filePath": "samples/sample_executions.csv",
-    "fileType": "csv",
-    "keywords": [
-      "executions", "test executions", "test runs", "logs", "defect rate",
-      "failed records", "passed records", "evidence", "environment", "prod",
-      "qa", "export executions", "audit log"
-    ],
-    "viewAction": {
-      "type": "navigate",
-      "target": "executions",
-      "label": "View Test Executions"
-    },
-    "downloadAction": {
-      "type": "export_execs_csv",
-      "filename": "dqd-executions.csv",
-      "label": "Export Executions CSV"
-    }
-  },
-  {
-    "id": "feat-issues",
-    "title": "Issues, Defect Triage & Remediation (CAPA)",
-    "category": "System Features",
-    "type": "feature",
-    "view": "issues",
-    "description": "Remediation issue tracker, incident tickets, corrective action plans (CAPA), root cause assignments, and resolution statuses.",
-    "keywords": [
-      "issues", "remediation", "incidents", "defects", "capa", "tickets",
-      "jira", "servicenow", "sla", "action items", "unresolved issues",
-      "corrective actions"
-    ],
-    "viewAction": {
-      "type": "navigate",
-      "target": "issues",
-      "label": "View Issues & Remediation"
     }
   },
   {
