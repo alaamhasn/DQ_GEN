@@ -11,6 +11,14 @@ An offline, zero-backend technical documentation, modular breakdown, lineage, SQ
    ```bash
    node build-single-file.js
    ```
+   Or reset/rebuild a clean shareable copy (with personal author fields reset to `null`) using Python 3:
+   ```bash
+   python reset_single_file.py
+   # Optional flags:
+   #   --out path/to/share.html   Write to a custom file path
+   #   --wipe-on-first-open       Clear prior browser DQD IndexedDB/localStorage once on first open
+   #   --from-git                 Restore Data-Workspace-Documenter.html directly from git HEAD
+   ```
 
 > **Zero installation overhead:** No web server, database, PHP, or internet connection required.
 
@@ -62,6 +70,7 @@ Data-Quality-Documenter/
 ├── index.html                    # Main application shell (unified ?v=8.0 cache-busters)
 ├── Data-Workspace-Documenter.html # Generated single-file 100% offline bundle
 ├── build-single-file.js          # Zero-dependency single-file HTML bundler
+├── reset_single_file.py          # Zero-dependency Python reset/clean-share HTML builder
 ├── styles.css                    # Design system, responsive layout & dark mode
 ├── config.js                     # Baseline configuration & profile defaults
 ├── config.env.example            # Example .env configuration template
