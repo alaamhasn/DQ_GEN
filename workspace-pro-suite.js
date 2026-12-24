@@ -12,9 +12,66 @@
 (function () {
   'use strict';
 
-  const PROJECT_COLORS = ['#5B5CE6', '#10B981', '#0EA5E9', '#F59E0B', '#EC4899', '#8B5CF6', '#334155', '#DC2626'];
-  const PROJECT_ICONS = ['📁', '🚀', '🛡️', '📊', '⚙️', '🧩', '🏛️', '🗂️'];
+  const PROJECT_COLORS = [
+    '#5B5CE6', '#4F46E5', '#7C3AED', '#EC4899',
+    '#EF4444', '#F59E0B', '#10B981', '#14B8A6',
+    '#0EA5E9', '#2563EB', '#334155', '#0F172A'
+  ];
+  const PROJECT_ICONS = [
+    '📁', '🚀', '🛡️', '📊', '⚙️', '🧩', '🏛️', '🗂️',
+    '🗄️', '📈', '🔬', '🌐', '⚡', '🎯', '📦', '🧠',
+    '🔒', '💎', '🧭', '🏗️', '🛰️', '📋', '🏷️', '✨'
+  ];
   const BRANDING_SWATCHES = ['#5B5CE6', '#10B981', '#0EA5E9', '#334155', '#DC2626'];
+
+  function normalizeHex(hex, fallback = '#5B5CE6') {
+    if (!hex || typeof hex !== 'string') return fallback;
+    let h = hex.trim();
+    if (!h.startsWith('#')) h = '#' + h;
+    if (/^#[0-9a-fA-F]{3}$/.test(h)) {
+      h = '#' + h[1] + h[1] + h[2] + h[2] + h[3] + h[3];
+    }
+    return /^#[0-9a-fA-F]{6}$/.test(h) ? h.toUpperCase() : fallback;
+  }
+
+  function hexToHsl(hex) {
+    const clean = normalizeHex(hex).slice(1);
+    const r = parseInt(clean.slice(0, 2), 16) / 255;
+    const g = parseInt(clean.slice(2, 4), 16) / 255;
+    const b = parseInt(clean.slice(4, 6), 16) / 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    let h = 0;
+    let s = 0;
+    const l = (max + min) / 2;
+    if (max !== min) {
+      const d = max - min;
+      s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+      if (max === r) h = ((g - b) / d + (g < b ? 6 : 0));
+      else if (max === g) h = ((b - r) / d + 2);
+      else h = ((r - g) / d + 4);
+      h *= 60;
+    }
+    return { h: Math.round(h), s: Math.round(s * 100), l: Math.round(l * 100) };
+  }
+
+  function hslToHex(h, s, l) {
+    const hue = ((Number(h) % 360) + 360) % 360;
+    const sat = Math.max(0, Math.min(100, Number(s))) / 100;
+    const lig = Math.max(0, Math.min(100, Number(l))) / 100;
+    const c = (1 - Math.abs(2 * lig - 1)) * sat;
+    const x = c * (1 - Math.abs(((hue / 60) % 2) - 1));
+    const m = lig - c / 2;
+    let r = 0, g = 0, b = 0;
+    if (hue < 60) { r = c; g = x; }
+    else if (hue < 120) { r = x; g = c; }
+    else if (hue < 180) { g = c; b = x; }
+    else if (hue < 240) { g = x; b = c; }
+    else if (hue < 300) { r = x; b = c; }
+    else { r = c; b = x; }
+    const toHex = (v) => Math.round((v + m) * 255).toString(16).padStart(2, '0');
+    return (`#${toHex(r)}${toHex(g)}${toHex(b)}`).toUpperCase();
+  }
 
   const PDF_BRANDING_DEFAULTS = {
     // Layout & visual style
@@ -253,6 +310,61 @@
       return out;
     },
 
+    renderProjectAvatarHtml(proj, size = 'md') {
+      const safeSize = ['xs', 'sm', 'md', 'lg'].includes(size) ? size : 'md';
+      const color = normalizeHex(proj?.color || '#5B5CE6');
+      const img = String(proj?.iconImage || '').trim();
+      const esc = (v) => (typeof this.escapeHtml === 'function' ? this.escapeHtml(v) : String(v || ''));
+      if (img && /^data:image\//i.test(img)) {
+        return `<span class="prj-avatar prj-avatar-${safeSize} is-img" style="--prj-color:${esc(color)};"><img src="${esc(img)}" alt="${esc(proj?.name || 'Project')}"></span>`;
+      }
+      return `<span class="prj-avatar prj-avatar-${safeSize}" style="--prj-color:${esc(color)};">${esc(proj?.icon || '📁')}</span>`;
+    },
+
+    _resizeProjectImageFile(file, maxSize = 192) {
+      return new Promise((resolve, reject) => {
+        if (!file) { reject(new Error('No file selected.')); return; }
+        if (file.size > 4 * 1024 * 1024) {
+          reject(new Error('Image is too large (max 4 MB).'));
+          return;
+        }
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error('Failed to read image file.'));
+        reader.onload = () => {
+          const dataUrl = String(reader.result || '');
+          if (file.type === 'image/svg+xml') {
+            resolve(dataUrl);
+            return;
+          }
+          const img = new Image();
+          img.onerror = () => resolve(dataUrl);
+          img.onload = () => {
+            try {
+              const canvas = document.createElement('canvas');
+              let w = img.naturalWidth || maxSize;
+              let h = img.naturalHeight || maxSize;
+              if (w > maxSize || h > maxSize) {
+                const ratio = Math.min(maxSize / w, maxSize / h);
+                w = Math.max(1, Math.round(w * ratio));
+                h = Math.max(1, Math.round(h * ratio));
+              }
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext('2d');
+              ctx.clearRect(0, 0, w, h);
+              ctx.drawImage(img, 0, 0, w, h);
+              const out = canvas.toDataURL('image/png');
+              resolve(out);
+            } catch (e) {
+              resolve(dataUrl);
+            }
+          };
+          img.src = dataUrl;
+        };
+        reader.readAsDataURL(file);
+      });
+    },
+
     async saveProject(projectObj) {
       if (!Array.isArray(this.projects)) this.projects = [];
       const now = new Date().toISOString();
@@ -262,7 +374,8 @@
         name: String(projectObj.name || 'Untitled Project').trim(),
         description: String(projectObj.description || '').trim(),
         icon: projectObj.icon || '📁',
-        color: projectObj.color || '#5B5CE6',
+        iconImage: String(projectObj.iconImage || '').trim(),
+        color: normalizeHex(projectObj.color || '#5B5CE6'),
         pinned: Boolean(projectObj.pinned),
         createdAt: existingIdx >= 0 ? (this.projects[existingIdx].createdAt || now) : now,
         updatedAt: now
@@ -322,31 +435,172 @@
 
     openProjectEditorModal(existingProj = null) {
       const isEdit = Boolean(existingProj);
+      const state = {
+        icon: existingProj?.icon || '📁',
+        iconImage: (existingProj?.iconImage && /^data:image\//i.test(existingProj.iconImage)) ? existingProj.iconImage : '',
+        visualMode: (existingProj?.iconImage && /^data:image\//i.test(existingProj.iconImage)) ? 'image' : 'icon',
+        color: normalizeHex(existingProj?.color || '#5B5CE6'),
+        selectedDocIds: new Set(
+          isEdit ? (this.documents || []).filter(d => d.projectId === existingProj.id).map(d => d.id) : []
+        ),
+        docSearch: ''
+      };
+      const initialHsl = hexToHsl(state.color);
+      const allDocs = (this.documents || []).slice().sort((a, b) =>
+        String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || ''))
+      );
+      const projectsMap = {};
+      (this.projects || []).forEach(p => { if (p && p.id) projectsMap[p.id] = p; });
+
+      const buildPreviewAvatar = () => this.renderProjectAvatarHtml({
+        name: document.getElementById('prj-in-name')?.value || existingProj?.name || 'Project',
+        icon: state.icon,
+        iconImage: state.visualMode === 'image' ? state.iconImage : '',
+        color: state.color
+      }, 'lg');
+
       const html = `
-        <div style="display:flex;flex-direction:column;gap:12px;">
-          <div class="form-group" style="margin-bottom:0;">
-            <label class="form-label required">Project Name</label>
-            <input type="text" id="prj-in-name" class="form-control" value="${this.escapeHtml(existingProj?.name || '')}" placeholder="e.g. Q1 Lakehouse Migration">
-          </div>
-          <div class="form-group" style="margin-bottom:0;">
-            <label class="form-label">Description</label>
-            <textarea id="prj-in-desc" class="form-control" rows="2" placeholder="Scope, goals, or team context...">${this.escapeHtml(existingProj?.description || '')}</textarea>
-          </div>
-          <div class="grid-cols-2" style="gap:10px;">
-            <div class="form-group" style="margin-bottom:0;">
-              <label class="form-label">Icon</label>
-              <select id="prj-in-icon" class="form-control form-control-sm">
-                ${PROJECT_ICONS.map(ic => `<option value="${ic}" ${(existingProj?.icon || '📁') === ic ? 'selected' : ''}>${ic} ${ic}</option>`).join('')}
-              </select>
-            </div>
-            <div class="form-group" style="margin-bottom:0;">
-              <label class="form-label">Accent Color</label>
-              <select id="prj-in-color" class="form-control form-control-sm">
-                ${PROJECT_COLORS.map(c => `<option value="${c}" ${(existingProj?.color || '#5B5CE6') === c ? 'selected' : ''}>${c}</option>`).join('')}
-              </select>
+        <div class="prj-editor-modal">
+          <!-- Live Preview Banner -->
+          <div class="prj-editor-preview" id="prj-editor-preview" style="--prj-color:${this.escapeHtml(state.color)};">
+            <div class="prj-editor-preview-bar" id="prj-preview-bar" style="background:${this.escapeHtml(state.color)};"></div>
+            <div class="prj-editor-preview-inner">
+              <div id="prj-preview-avatar">${this.renderProjectAvatarHtml({ name: existingProj?.name || 'New Project', icon: state.icon, iconImage: state.visualMode === 'image' ? state.iconImage : '', color: state.color }, 'lg')}</div>
+              <div style="min-width:0;flex:1;">
+                <div class="prj-editor-preview-title" id="prj-preview-title">${this.escapeHtml(existingProj?.name || 'New Project')}</div>
+                <div class="prj-editor-preview-desc" id="prj-preview-desc">${this.escapeHtml(existingProj?.description || 'Live preview of how your project card will appear')}</div>
+              </div>
+              <span class="badge badge-info" id="prj-preview-doc-count" style="flex-shrink:0;">${state.selectedDocIds.size} doc${state.selectedDocIds.size === 1 ? '' : 's'}</span>
             </div>
           </div>
-          <label class="hub-check-row"><input type="checkbox" id="prj-in-pinned" ${existingProj?.pinned ? 'checked' : ''}> Pin this project to top</label>
+
+          <!-- Core Details -->
+          <div class="prj-editor-section">
+            <div class="form-group" style="margin-bottom:10px;">
+              <label class="form-label required" for="prj-in-name">Project Name</label>
+              <input type="text" id="prj-in-name" class="form-control" value="${this.escapeHtml(existingProj?.name || '')}" placeholder="e.g. Q1 Lakehouse Migration">
+            </div>
+            <div class="form-group" style="margin-bottom:8px;">
+              <label class="form-label" for="prj-in-desc">Description</label>
+              <textarea id="prj-in-desc" class="form-control" rows="2" placeholder="Scope, goals, or team context...">${this.escapeHtml(existingProj?.description || '')}</textarea>
+            </div>
+            <label class="hub-check-row" style="margin-top:2px;"><input type="checkbox" id="prj-in-pinned" ${existingProj?.pinned ? 'checked' : ''}> Pin this project to top</label>
+          </div>
+
+          <!-- Visual Identity & Smooth Color -->
+          <div class="prj-editor-two-col">
+            <!-- Icon OR Image Upload -->
+            <div class="prj-editor-section">
+              <div class="prj-section-head">
+                <label class="form-label" style="margin:0;">Project Icon / Image</label>
+                <div class="prj-mode-tabs" role="tablist">
+                  <button type="button" class="prj-mode-tab ${state.visualMode === 'icon' ? 'active' : ''}" data-mode="icon" id="prj-tab-icon">😀 Icon</button>
+                  <button type="button" class="prj-mode-tab ${state.visualMode === 'image' ? 'active' : ''}" data-mode="image" id="prj-tab-image">🖼️ Image</button>
+                </div>
+              </div>
+
+              <div id="prj-panel-icon" style="${state.visualMode === 'icon' ? '' : 'display:none;'}">
+                <div class="prj-icon-grid" id="prj-icon-grid">
+                  ${PROJECT_ICONS.map(ic => `
+                    <button type="button" class="prj-icon-option ${state.icon === ic ? 'active' : ''}" data-icon="${ic}" title="${ic}">${ic}</button>
+                  `).join('')}
+                </div>
+              </div>
+
+              <div id="prj-panel-image" style="${state.visualMode === 'image' ? '' : 'display:none;'}">
+                <input type="file" id="prj-in-image-file" accept="image/png,image/jpeg,image/webp,image/gif,image/svg+xml" style="display:none;">
+                <div class="prj-image-dropzone" id="prj-image-dropzone">
+                  <div id="prj-image-preview-wrap" style="${state.iconImage ? '' : 'display:none;'}">
+                    <img id="prj-image-preview-img" src="${this.escapeHtml(state.iconImage)}" alt="Project image preview">
+                  </div>
+                  <div id="prj-image-empty-wrap" style="${state.iconImage ? 'display:none;' : ''}">
+                    <div style="font-size:24px;margin-bottom:4px;">🖼️</div>
+                    <div style="font-size:12.5px;font-weight:700;color:var(--text-color);">Click to upload or drag &amp; drop</div>
+                    <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">PNG, JPG, WebP, GIF, or SVG (auto-resized)</div>
+                  </div>
+                  <div style="display:flex;gap:8px;justify-content:center;margin-top:10px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-outline btn-xs" id="btn-prj-choose-img">${state.iconImage ? 'Replace Image' : 'Choose Image'}</button>
+                    <button type="button" class="btn btn-outline btn-xs" id="btn-prj-remove-img" style="color:#ef4444;${state.iconImage ? '' : 'display:none;'}">Remove</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Smooth Color Input -->
+            <div class="prj-editor-section">
+              <div class="prj-section-head">
+                <label class="form-label" style="margin:0;">Accent Color</label>
+                <span class="prj-color-hex-chip" id="prj-color-hex-chip" style="background:${this.escapeHtml(state.color)}18;color:${this.escapeHtml(state.color)};border-color:${this.escapeHtml(state.color)}44;">${this.escapeHtml(state.color)}</span>
+              </div>
+
+              <div class="prj-color-smooth-row">
+                <label class="prj-color-well" title="Pick any custom color">
+                  <input type="color" id="prj-in-color-picker" value="${this.escapeHtml(state.color)}">
+                </label>
+                <input type="text" id="prj-in-color-hex" class="form-control form-control-sm" value="${this.escapeHtml(state.color)}" maxlength="7" placeholder="#5B5CE6" style="font-family:ui-monospace,SFMono-Regular,Menlo,monospace;text-transform:uppercase;flex:1;">
+              </div>
+
+              <div class="prj-hue-wrap">
+                <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--text-muted);margin-bottom:4px;">
+                  <span>Smooth Hue Slider</span>
+                  <span id="prj-hue-deg">${initialHsl.h}°</span>
+                </div>
+                <input type="range" id="prj-in-color-hue" class="prj-hue-slider" min="0" max="360" step="1" value="${initialHsl.h}">
+              </div>
+
+              <div class="prj-color-swatches" id="prj-color-swatches">
+                ${PROJECT_COLORS.map(c => `
+                  <button type="button" class="prj-color-swatch ${state.color === normalizeHex(c) ? 'active' : ''}" data-color="${normalizeHex(c)}" style="background:${c};" title="${c}"></button>
+                `).join('')}
+              </div>
+            </div>
+          </div>
+
+          <!-- Inline Document Selection -->
+          <div class="prj-editor-section">
+            <div class="prj-section-head" style="flex-wrap:wrap;gap:8px;">
+              <label class="form-label" style="margin:0;">
+                Include Documents &amp; Breakdowns
+                <span class="badge badge-info" id="prj-doc-selected-badge" style="margin-left:6px;">${state.selectedDocIds.size} selected</span>
+              </label>
+              ${allDocs.length > 0 ? `
+                <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                  <input type="text" id="prj-doc-picker-search" class="form-control form-control-sm" placeholder="Filter documents..." style="width:170px;">
+                  <button type="button" class="btn btn-outline btn-xs" id="btn-prj-doc-sel-all">Select Visible</button>
+                  <button type="button" class="btn btn-outline btn-xs" id="btn-prj-doc-clear">Clear</button>
+                </div>
+              ` : ''}
+            </div>
+
+            ${allDocs.length === 0 ? `
+              <div style="padding:14px;text-align:center;color:var(--text-muted);font-size:12px;border:1px dashed var(--surface-border);border-radius:10px;background:var(--surface-alt);">
+                No documents exist yet. Save this project now and add documents anytime.
+              </div>
+            ` : `
+              <div class="prj-assign-list prj-editor-doc-list" id="prj-editor-doc-list">
+                ${allDocs.map(d => {
+                  const checked = state.selectedDocIds.has(d.id);
+                  const otherProj = (d.projectId && d.projectId !== existingProj?.id) ? projectsMap[d.projectId] : null;
+                  const searchText = `${d.title || ''} ${d.id || ''} ${d.docMode || ''} ${d.status || ''} ${otherProj?.name || ''}`.toLowerCase();
+                  return `
+                    <label class="prj-assign-row ${checked ? 'is-checked' : ''}" data-doc-search="${this.escapeHtml(searchText)}" data-doc-id="${this.escapeHtml(d.id)}">
+                      <input type="checkbox" class="prj-editor-doc-chk" value="${this.escapeHtml(d.id)}" ${checked ? 'checked' : ''}>
+                      <span style="flex:1;min-width:0;">
+                        <strong style="display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">${this.escapeHtml(d.title || d.id)}</strong>
+                        <span style="font-size:11px;color:var(--text-muted);display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                          <span>${this.escapeHtml(d.id)}</span>
+                          <span>&bull;</span>
+                          <span>${this.escapeHtml(d.docMode || 'spec')}</span>
+                          ${d.status ? `<span>&bull;</span><span>${this.escapeHtml(d.status)}</span>` : ''}
+                        </span>
+                      </span>
+                      ${otherProj ? `<span class="badge badge-outline" style="font-size:10px;flex-shrink:0;" title="Will move from ${this.escapeHtml(otherProj.name)}">In: ${this.escapeHtml(otherProj.name)}</span>` : ''}
+                    </label>
+                  `;
+                }).join('')}
+              </div>
+            `}
+          </div>
         </div>
       `;
 
@@ -359,23 +613,260 @@
             const name = (document.getElementById('prj-in-name')?.value || '').trim();
             if (!name) {
               this.showToast('Please enter a project name', 'warning');
+              document.getElementById('prj-in-name')?.focus();
               return;
             }
+            const iconImageToSave = (state.visualMode === 'image' && state.iconImage) ? state.iconImage : '';
             const saved = await this.saveProject({
               id: existingProj?.id,
               name,
               description: (document.getElementById('prj-in-desc')?.value || '').trim(),
-              icon: document.getElementById('prj-in-icon')?.value || '📁',
-              color: document.getElementById('prj-in-color')?.value || '#5B5CE6',
+              icon: state.icon || '📁',
+              iconImage: iconImageToSave,
+              color: normalizeHex(state.color || '#5B5CE6'),
               pinned: Boolean(document.getElementById('prj-in-pinned')?.checked)
             });
+
+            // Sync document memberships selected inside the modal
+            let updatedMembersCount = 0;
+            const nowIso = new Date().toISOString();
+            for (const doc of (this.documents || [])) {
+              const shouldBelong = state.selectedDocIds.has(doc.id);
+              const currentlyBelongs = doc.projectId === saved.id;
+              if (shouldBelong && !currentlyBelongs) {
+                doc.projectId = saved.id;
+                doc.updatedAt = nowIso;
+                try { await this.dbPut('documents', doc); } catch (e) {}
+                if (this.currentDoc && this.currentDoc.id === doc.id) this.currentDoc.projectId = saved.id;
+                updatedMembersCount++;
+              } else if (!shouldBelong && currentlyBelongs) {
+                doc.projectId = '';
+                doc.updatedAt = nowIso;
+                try { await this.dbPut('documents', doc); } catch (e) {}
+                if (this.currentDoc && this.currentDoc.id === doc.id) this.currentDoc.projectId = '';
+                updatedMembersCount++;
+              }
+            }
+
             this._activeProjectId = saved.id;
+            this.updateSidebarBadges?.();
             this.closeModal();
-            this.showToast(`Project "${saved.name}" saved`, 'success');
+            this.showToast(
+              `Project "${saved.name}" saved${updatedMembersCount > 0 ? ` (${state.selectedDocIds.size} doc(s) linked)` : ''}`,
+              'success'
+            );
             if (this.currentView === 'projects') this.renderProjects(document.getElementById('main-content-view'));
+            else if (this.currentView === 'documents') this.renderDocuments?.(document.getElementById('main-content-view'));
+            else if (this.currentView === 'users') this.renderUserDirectory?.(document.getElementById('main-content-view'));
+            else if (this.currentView === 'action-tracker') this.renderActionTracker?.(document.getElementById('main-content-view'));
           }
         }
-      ]);
+      ], { size: 'lg' });
+
+      // Live bindings inside modal
+      const syncPreview = () => {
+        const previewEl = document.getElementById('prj-editor-preview');
+        const barEl = document.getElementById('prj-preview-bar');
+        const avatarEl = document.getElementById('prj-preview-avatar');
+        const titleEl = document.getElementById('prj-preview-title');
+        const descEl = document.getElementById('prj-preview-desc');
+        const docCountEl = document.getElementById('prj-preview-doc-count');
+        const badgeEl = document.getElementById('prj-doc-selected-badge');
+
+        const curName = (document.getElementById('prj-in-name')?.value || '').trim() || 'New Project';
+        const curDesc = (document.getElementById('prj-in-desc')?.value || '').trim() || 'Live preview of how your project card will appear';
+        if (previewEl) previewEl.style.setProperty('--prj-color', state.color);
+        if (barEl) barEl.style.background = state.color;
+        if (avatarEl) avatarEl.innerHTML = buildPreviewAvatar();
+        if (titleEl) titleEl.textContent = curName;
+        if (descEl) descEl.textContent = curDesc;
+        const cnt = state.selectedDocIds.size;
+        if (docCountEl) docCountEl.textContent = `${cnt} doc${cnt === 1 ? '' : 's'}`;
+        if (badgeEl) badgeEl.textContent = `${cnt} selected`;
+      };
+
+      const applyColor = (newHex, source = '') => {
+        const valid = normalizeHex(newHex, state.color);
+        state.color = valid;
+        const picker = document.getElementById('prj-in-color-picker');
+        const hexIn = document.getElementById('prj-in-color-hex');
+        const hueEl = document.getElementById('prj-in-color-hue');
+        const hueDeg = document.getElementById('prj-hue-deg');
+        const chip = document.getElementById('prj-color-hex-chip');
+
+        if (picker && source !== 'picker') picker.value = valid;
+        if (hexIn && source !== 'hex') hexIn.value = valid;
+        const hsl = hexToHsl(valid);
+        if (hueEl && source !== 'hue') hueEl.value = hsl.h;
+        if (hueDeg) hueDeg.textContent = `${source === 'hue' ? (hueEl?.value || hsl.h) : hsl.h}°`;
+        if (chip) {
+          chip.textContent = valid;
+          chip.style.background = `${valid}18`;
+          chip.style.color = valid;
+          chip.style.borderColor = `${valid}44`;
+        }
+        document.querySelectorAll('#prj-color-swatches .prj-color-swatch').forEach(sw => {
+          sw.classList.toggle('active', normalizeHex(sw.dataset.color) === valid);
+        });
+        syncPreview();
+      };
+
+      document.getElementById('prj-in-name')?.addEventListener('input', syncPreview);
+      document.getElementById('prj-in-desc')?.addEventListener('input', syncPreview);
+
+      // Visual mode tabs (Icon vs Image)
+      const setVisualMode = (mode) => {
+        state.visualMode = mode === 'image' ? 'image' : 'icon';
+        document.getElementById('prj-tab-icon')?.classList.toggle('active', state.visualMode === 'icon');
+        document.getElementById('prj-tab-image')?.classList.toggle('active', state.visualMode === 'image');
+        const pIcon = document.getElementById('prj-panel-icon');
+        const pImg = document.getElementById('prj-panel-image');
+        if (pIcon) pIcon.style.display = state.visualMode === 'icon' ? '' : 'none';
+        if (pImg) pImg.style.display = state.visualMode === 'image' ? '' : 'none';
+        syncPreview();
+      };
+      document.getElementById('prj-tab-icon')?.addEventListener('click', () => setVisualMode('icon'));
+      document.getElementById('prj-tab-image')?.addEventListener('click', () => setVisualMode('image'));
+
+      // Icon grid click
+      document.querySelectorAll('#prj-icon-grid .prj-icon-option').forEach(btn => {
+        btn.addEventListener('click', () => {
+          state.icon = btn.dataset.icon || '📁';
+          document.querySelectorAll('#prj-icon-grid .prj-icon-option').forEach(b => b.classList.toggle('active', b === btn));
+          syncPreview();
+        });
+      });
+
+      // Image upload & drag/drop
+      const fileInput = document.getElementById('prj-in-image-file');
+      const dropzone = document.getElementById('prj-image-dropzone');
+      const handleImageFile = async (file) => {
+        if (!file) return;
+        if (!file.type.startsWith('image/')) {
+          this.showToast('Please select a valid image file (PNG, JPG, WebP, GIF, or SVG).', 'warning');
+          return;
+        }
+        try {
+          const dataUrl = await this._resizeProjectImageFile(file, 192);
+          state.iconImage = dataUrl;
+          state.visualMode = 'image';
+          const prevWrap = document.getElementById('prj-image-preview-wrap');
+          const prevImg = document.getElementById('prj-image-preview-img');
+          const emptyWrap = document.getElementById('prj-image-empty-wrap');
+          const removeBtn = document.getElementById('btn-prj-remove-img');
+          const chooseBtn = document.getElementById('btn-prj-choose-img');
+          if (prevImg) prevImg.src = dataUrl;
+          if (prevWrap) prevWrap.style.display = '';
+          if (emptyWrap) emptyWrap.style.display = 'none';
+          if (removeBtn) removeBtn.style.display = '';
+          if (chooseBtn) chooseBtn.textContent = 'Replace Image';
+          syncPreview();
+          this.showToast('Project image loaded', 'success');
+        } catch (err) {
+          this.showToast(err.message || 'Could not process image', 'error');
+        }
+      };
+
+      document.getElementById('btn-prj-choose-img')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        fileInput?.click();
+      });
+      dropzone?.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;
+        fileInput?.click();
+      });
+      fileInput?.addEventListener('change', (e) => {
+        const f = e.target.files && e.target.files[0];
+        if (f) handleImageFile(f);
+        e.target.value = '';
+      });
+      dropzone?.addEventListener('dragover', (e) => {
+        e.preventDefault();
+        dropzone.classList.add('is-dragover');
+      });
+      dropzone?.addEventListener('dragleave', () => dropzone.classList.remove('is-dragover'));
+      dropzone?.addEventListener('drop', (e) => {
+        e.preventDefault();
+        dropzone.classList.remove('is-dragover');
+        const f = e.dataTransfer?.files && e.dataTransfer.files[0];
+        if (f) handleImageFile(f);
+      });
+      document.getElementById('btn-prj-remove-img')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        state.iconImage = '';
+        const prevWrap = document.getElementById('prj-image-preview-wrap');
+        const prevImg = document.getElementById('prj-image-preview-img');
+        const emptyWrap = document.getElementById('prj-image-empty-wrap');
+        const removeBtn = document.getElementById('btn-prj-remove-img');
+        const chooseBtn = document.getElementById('btn-prj-choose-img');
+        if (prevImg) prevImg.src = '';
+        if (prevWrap) prevWrap.style.display = 'none';
+        if (emptyWrap) emptyWrap.style.display = '';
+        if (removeBtn) removeBtn.style.display = 'none';
+        if (chooseBtn) chooseBtn.textContent = 'Choose Image';
+        syncPreview();
+      });
+
+      // Smooth color controls
+      document.getElementById('prj-in-color-picker')?.addEventListener('input', (e) => applyColor(e.target.value, 'picker'));
+      document.getElementById('prj-in-color-hex')?.addEventListener('input', (e) => {
+        const raw = e.target.value.trim();
+        if (/^#?[0-9a-fA-F]{6}$/.test(raw) || /^#?[0-9a-fA-F]{3}$/.test(raw)) {
+          applyColor(raw, 'hex');
+        }
+      });
+      document.getElementById('prj-in-color-hue')?.addEventListener('input', (e) => {
+        const h = parseInt(e.target.value, 10) || 0;
+        const curHsl = hexToHsl(state.color);
+        const sat = Math.max(58, curHsl.s || 74);
+        const lig = (curHsl.l < 25 || curHsl.l > 78) ? 54 : (curHsl.l || 54);
+        applyColor(hslToHex(h, sat, lig), 'hue');
+      });
+      document.querySelectorAll('#prj-color-swatches .prj-color-swatch').forEach(sw => {
+        sw.addEventListener('click', () => applyColor(sw.dataset.color, 'swatch'));
+      });
+
+      // Inline document picker search & selection
+      const docSearchEl = document.getElementById('prj-doc-picker-search');
+      const docRows = Array.from(document.querySelectorAll('#prj-editor-doc-list .prj-assign-row'));
+      docSearchEl?.addEventListener('input', (e) => {
+        const q = e.target.value.toLowerCase().trim();
+        docRows.forEach(row => {
+          row.style.display = (!q || (row.dataset.docSearch || '').includes(q)) ? '' : 'none';
+        });
+      });
+      document.querySelectorAll('#prj-editor-doc-list .prj-editor-doc-chk').forEach(chk => {
+        chk.addEventListener('change', () => {
+          if (chk.checked) state.selectedDocIds.add(chk.value);
+          else state.selectedDocIds.delete(chk.value);
+          chk.closest('.prj-assign-row')?.classList.toggle('is-checked', chk.checked);
+          syncPreview();
+        });
+      });
+      document.getElementById('btn-prj-doc-sel-all')?.addEventListener('click', () => {
+        docRows.forEach(row => {
+          if (row.style.display === 'none') return;
+          const chk = row.querySelector('.prj-editor-doc-chk');
+          if (chk) {
+            chk.checked = true;
+            state.selectedDocIds.add(chk.value);
+            row.classList.add('is-checked');
+          }
+        });
+        syncPreview();
+      });
+      document.getElementById('btn-prj-doc-clear')?.addEventListener('click', () => {
+        docRows.forEach(row => {
+          const chk = row.querySelector('.prj-editor-doc-chk');
+          if (chk) {
+            chk.checked = false;
+            state.selectedDocIds.delete(chk.value);
+            row.classList.remove('is-checked');
+          }
+        });
+        syncPreview();
+      });
+
       setTimeout(() => document.getElementById('prj-in-name')?.focus(), 20);
     },
 
@@ -638,7 +1129,7 @@
                   <div class="project-card ${isSel ? 'is-selected' : ''}" data-project-id="${this.escapeHtml(p.id)}">
                     <div class="project-color-bar" style="background:${this.escapeHtml(p.color || '#5B5CE6')};"></div>
                     <div class="project-card-top">
-                      <span class="project-card-icon">${this.escapeHtml(p.icon || '📁')}</span>
+                      ${this.renderProjectAvatarHtml(p, 'md')}
                       <div class="project-card-actions">
                         <button type="button" class="prj-icon-btn btn-prj-pin" data-id="${this.escapeHtml(p.id)}" title="${p.pinned ? 'Unpin' : 'Pin'}">${p.pinned ? '★' : '☆'}</button>
                         <button type="button" class="prj-icon-btn btn-prj-edit" data-id="${this.escapeHtml(p.id)}" title="Edit Project">✏️</button>
@@ -662,7 +1153,7 @@
               <div class="card project-detail-card">
                 <div class="card-header" style="justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;background:var(--surface-alt);">
                   <div style="display:flex;align-items:center;gap:10px;">
-                    <span style="font-size:20px;">${this.escapeHtml(activeProj.icon || '📁')}</span>
+                    ${this.renderProjectAvatarHtml(activeProj, 'md')}
                     <div>
                       <span class="card-title" style="margin:0;">${this.escapeHtml(activeProj.name)}</span>
                       <div style="font-size:11.5px;color:var(--text-muted);">${members.length} document${members.length === 1 ? '' : 's'} / breakdown${members.length === 1 ? '' : 's'}</div>
@@ -813,7 +1304,7 @@
             <div class="ps-badges">
               <span class="lp-meta-chip">${this.escapeHtml(doc.id || 'DRAFT')}</span>
               <span class="lp-status-pill">${this.escapeHtml(doc.status || 'Draft')} &bull; v${this.escapeHtml(doc.version || '1.0')}</span>
-              ${proj ? `<span class="doc-project-pill" style="border-color:${this.escapeHtml(proj.color)};">${this.escapeHtml(proj.icon || '📁')} ${this.escapeHtml(proj.name)}</span>` : ''}
+              ${proj ? `<span class="doc-project-pill" style="border-color:${this.escapeHtml(proj.color)};">${this.renderProjectAvatarHtml(proj, 'xs')} ${this.escapeHtml(proj.name)}</span>` : ''}
               ${tags.map(t => `<span class="doc-tag-pill">#${this.escapeHtml(t)}</span>`).join('')}
             </div>
             <h1 class="ps-title">${this.escapeHtml(doc.title || 'Untitled Document')}</h1>
@@ -2103,7 +2594,17 @@
     _parseActionDateInfo(dateStr) {
       const raw = String(dateStr || '').trim();
       if (!raw) {
-        return { raw: '', iso: '', dateObj: null, bucket: 'unscheduled', label: 'Unscheduled', daysDiff: null };
+        return {
+          raw: '',
+          iso: '',
+          dateObj: null,
+          hasDate: false,
+          isStandardDate: false,
+          bucket: 'undated',
+          displayDate: 'No date',
+          monthKey: '',
+          monthLabel: ''
+        };
       }
       const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})/);
       let parsed = null;
@@ -2120,27 +2621,39 @@
         }
       } else {
         const tryDate = new Date(raw);
-        if (!isNaN(tryDate.getTime())) {
+        if (!isNaN(tryDate.getTime()) && /\d{4}/.test(raw)) {
           parsed = new Date(tryDate.getFullYear(), tryDate.getMonth(), tryDate.getDate());
           iso = `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}-${String(parsed.getDate()).padStart(2, '0')}`;
         }
       }
       if (!parsed) {
-        return { raw, iso: '', dateObj: null, bucket: 'unscheduled', label: raw, daysDiff: null };
+        return {
+          raw,
+          iso: '',
+          dateObj: null,
+          hasDate: true,
+          isStandardDate: false,
+          bucket: 'custom',
+          displayDate: raw,
+          monthKey: '__custom__',
+          monthLabel: 'Custom Text'
+        };
       }
-      const now = new Date();
-      const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-      const daysDiff = Math.round((parsed.getTime() - today.getTime()) / 86400000);
-      if (daysDiff < 0) {
-        return { raw, iso, dateObj: parsed, bucket: 'overdue', label: `Overdue (${Math.abs(daysDiff)}d)`, daysDiff };
-      }
-      if (daysDiff === 0) {
-        return { raw, iso, dateObj: parsed, bucket: 'today', label: 'Due Today', daysDiff: 0 };
-      }
-      if (daysDiff <= 7) {
-        return { raw, iso, dateObj: parsed, bucket: 'upcoming7', label: `In ${daysDiff}d`, daysDiff };
-      }
-      return { raw, iso, dateObj: parsed, bucket: 'later', label: iso, daysDiff };
+      const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+      const monthLabel = `${months[parsed.getMonth()]} ${parsed.getFullYear()}`;
+      const displayDate = `${months[parsed.getMonth()]} ${parsed.getDate()}, ${parsed.getFullYear()}`;
+      const monthKey = `${parsed.getFullYear()}-${String(parsed.getMonth() + 1).padStart(2, '0')}`;
+      return {
+        raw,
+        iso,
+        dateObj: parsed,
+        hasDate: true,
+        isStandardDate: true,
+        bucket: 'dated',
+        displayDate,
+        monthKey,
+        monthLabel
+      };
     },
 
     collectAllBreakdownActions() {
@@ -2169,6 +2682,7 @@
             projectName: proj ? (proj.name || 'Project') : '',
             projectColor: proj ? (proj.color || '#5B5CE6') : '',
             projectIcon: proj ? (proj.icon || '📁') : '',
+            projectImage: proj ? (proj.iconImage || '') : '',
             itemId,
             wbs,
             title,
@@ -2241,34 +2755,74 @@
         projectId: '',
         owner: '',
         actionType: '',
+        monthKey: '',
         sort: 'date_asc'
       };
       this._actionTrackerFilters = filters;
 
-      const counts = {
-        all: allActions.length,
-        overdue: allActions.filter(a => a.dateInfo.bucket === 'overdue').length,
-        upcoming7: allActions.filter(a => a.dateInfo.bucket === 'today' || a.dateInfo.bucket === 'upcoming7').length,
-        scheduled: allActions.filter(a => a.dateInfo.bucket !== 'unscheduled').length,
-        unscheduled: allActions.filter(a => a.dateInfo.bucket === 'unscheduled').length
-      };
-
+      const uniqueDocs = new Set(allActions.map(a => a.docId));
       const uniqueOwners = Array.from(new Set(allActions.map(a => a.owner).filter(Boolean))).sort((a, b) => a.localeCompare(b));
       const uniqueTypes = Array.from(new Set(allActions.map(a => a.actionType).filter(Boolean))).sort((a, b) => a.localeCompare(b));
+      const uniqueProjectsCovered = new Set(allActions.map(a => a.projectId).filter(Boolean));
       const projects = (this.projects || []).slice().sort((a, b) => (a.name || '').localeCompare(b.name || ''));
 
+      const counts = {
+        all: allActions.length,
+        dated: allActions.filter(a => a.dateInfo.hasDate).length,
+        undated: allActions.filter(a => !a.dateInfo.hasDate).length,
+        assigned: allActions.filter(a => Boolean(a.owner)).length,
+        unassigned: allActions.filter(a => !a.owner).length
+      };
+      const datedPct = counts.all > 0 ? Math.round((counts.dated / counts.all) * 100) : 0;
+      const assignedPct = counts.all > 0 ? Math.round((counts.assigned / counts.all) * 100) : 0;
+
+      // Insights aggregations across all actions
+      const ownerStatsMap = new Map();
+      const typeStatsMap = new Map();
+      const monthStatsMap = new Map();
+      allActions.forEach(a => {
+        const oKey = a.owner || 'Unassigned';
+        ownerStatsMap.set(oKey, (ownerStatsMap.get(oKey) || 0) + 1);
+        if (a.actionType) {
+          typeStatsMap.set(a.actionType, (typeStatsMap.get(a.actionType) || 0) + 1);
+        }
+        if (a.dateInfo.isStandardDate && a.dateInfo.monthKey) {
+          const prev = monthStatsMap.get(a.dateInfo.monthKey) || { key: a.dateInfo.monthKey, label: a.dateInfo.monthLabel, count: 0 };
+          prev.count++;
+          monthStatsMap.set(a.dateInfo.monthKey, prev);
+        }
+      });
+      const customTextCount = allActions.filter(a => a.dateInfo.bucket === 'custom').length;
+      const topOwners = Array.from(ownerStatsMap.entries())
+        .map(([owner, count]) => ({ owner, count, pct: counts.all > 0 ? Math.round((count / counts.all) * 100) : 0 }))
+        .sort((a, b) => {
+          if (a.owner === 'Unassigned' && b.owner !== 'Unassigned') return 1;
+          if (b.owner === 'Unassigned' && a.owner !== 'Unassigned') return -1;
+          return b.count - a.count || a.owner.localeCompare(b.owner);
+        })
+        .slice(0, 5);
+      const topTypes = Array.from(typeStatsMap.entries())
+        .map(([type, count]) => ({ type, count }))
+        .sort((a, b) => b.count - a.count || a.type.localeCompare(b.type))
+        .slice(0, 8);
+      const topMonths = Array.from(monthStatsMap.values())
+        .sort((a, b) => a.key.localeCompare(b.key))
+        .slice(0, 6);
+
       let filtered = allActions.filter(a => {
-        if (filters.scope === 'overdue' && a.dateInfo.bucket !== 'overdue') return false;
-        if (filters.scope === 'upcoming7' && a.dateInfo.bucket !== 'today' && a.dateInfo.bucket !== 'upcoming7') return false;
-        if (filters.scope === 'scheduled' && a.dateInfo.bucket === 'unscheduled') return false;
-        if (filters.scope === 'unscheduled' && a.dateInfo.bucket !== 'unscheduled') return false;
+        if (filters.scope === 'dated' && !a.dateInfo.hasDate) return false;
+        if (filters.scope === 'undated' && a.dateInfo.hasDate) return false;
+        if (filters.scope === 'assigned' && !a.owner) return false;
+        if (filters.scope === 'unassigned' && Boolean(a.owner)) return false;
         if (filters.projectId === '__unassigned__' && a.projectId) return false;
         if (filters.projectId && filters.projectId !== '__unassigned__' && a.projectId !== filters.projectId) return false;
         if (filters.owner && a.owner !== filters.owner) return false;
         if (filters.actionType && a.actionType !== filters.actionType) return false;
+        if (filters.monthKey === '__custom__' && a.dateInfo.bucket !== 'custom') return false;
+        if (filters.monthKey && filters.monthKey !== '__custom__' && a.dateInfo.monthKey !== filters.monthKey) return false;
         if (filters.search) {
           const q = filters.search.toLowerCase();
-          const hay = `${a.wbs} ${a.title} ${a.parentTrail.join(' ')} ${a.docTitle} ${a.projectName} ${a.owner} ${a.actionType} ${a.actionDate}`.toLowerCase();
+          const hay = `${a.wbs} ${a.title} ${a.parentTrail.join(' ')} ${a.docTitle} ${a.projectName} ${a.owner} ${a.actionType} ${a.actionDate} ${a.dateInfo.displayDate}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -2282,6 +2836,9 @@
         if (sortMode === 'doc') {
           return a.docTitle.localeCompare(b.docTitle) || a.wbs.localeCompare(b.wbs, undefined, { numeric: true });
         }
+        if (sortMode === 'type') {
+          return (a.actionType || 'zzz').localeCompare(b.actionType || 'zzz') || a.docTitle.localeCompare(b.docTitle);
+        }
         const aTime = a.dateInfo.dateObj ? a.dateInfo.dateObj.getTime() : null;
         const bTime = b.dateInfo.dateObj ? b.dateInfo.dateObj.getTime() : null;
         if (aTime === null && bTime === null) return a.docTitle.localeCompare(b.docTitle) || a.wbs.localeCompare(b.wbs, undefined, { numeric: true });
@@ -2290,19 +2847,15 @@
         return sortMode === 'date_desc' ? (bTime - aTime) : (aTime - bTime);
       });
 
-      const pillClass = (bucket) => {
-        if (bucket === 'overdue') return 'act-date-overdue';
-        if (bucket === 'today') return 'act-date-today';
-        if (bucket === 'upcoming7') return 'act-date-upcoming';
-        if (bucket === 'later') return 'act-date-later';
-        return 'act-date-unscheduled';
-      };
+      const hasActiveFilters = Boolean(
+        filters.scope !== 'all' || filters.search || filters.projectId || filters.owner || filters.actionType || filters.monthKey
+      );
 
       container.innerHTML = `
         <div class="act-page-header">
           <div>
             <h2 style="margin:0;font-size:1.35rem;font-weight:800;color:var(--text-color);">Cross-Document Action Tracker</h2>
-            <p style="margin:4px 0 0;font-size:0.86rem;color:var(--text-muted);">Aggregate agenda of every breakdown action, owner, action type, and target date across all documents and projects.</p>
+            <p style="margin:4px 0 0;font-size:0.86rem;color:var(--text-muted);">Overview of every breakdown action, owner, action type, and reference date across all documents and projects. Dates are informational metadata.</p>
           </div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;">
             <button type="button" class="btn btn-outline btn-sm" id="btn-export-actions-csv">📥 Export CSV (${filtered.length})</button>
@@ -2310,37 +2863,127 @@
           </div>
         </div>
 
+        <!-- Informational KPI / Scope Cards -->
         <div class="act-kpi-grid">
           <button type="button" class="act-kpi-card ${filters.scope === 'all' ? 'active' : ''}" data-scope="all">
             <span class="act-kpi-label">All Actions</span>
             <span class="act-kpi-val">${counts.all}</span>
-            <span class="act-kpi-sub">Across ${(new Set(allActions.map(a => a.docId))).size} doc(s)</span>
+            <span class="act-kpi-sub">Across ${uniqueDocs.size} doc${uniqueDocs.size === 1 ? '' : 's'}</span>
           </button>
-          <button type="button" class="act-kpi-card ${filters.scope === 'overdue' ? 'active' : ''}" data-scope="overdue">
-            <span class="act-kpi-label" style="color:#dc2626;">Overdue</span>
-            <span class="act-kpi-val" style="color:#dc2626;">${counts.overdue}</span>
-            <span class="act-kpi-sub">Past target date</span>
+          <button type="button" class="act-kpi-card ${filters.scope === 'dated' ? 'active' : ''}" data-scope="dated">
+            <span class="act-kpi-label" style="color:#2563eb;">With Date</span>
+            <span class="act-kpi-val" style="color:#2563eb;">${counts.dated}</span>
+            <span class="act-kpi-sub">${datedPct}% have date info</span>
           </button>
-          <button type="button" class="act-kpi-card ${filters.scope === 'upcoming7' ? 'active' : ''}" data-scope="upcoming7">
-            <span class="act-kpi-label" style="color:#d97706;">Due in 7 Days</span>
-            <span class="act-kpi-val" style="color:#d97706;">${counts.upcoming7}</span>
-            <span class="act-kpi-sub">Today + next week</span>
+          <button type="button" class="act-kpi-card ${filters.scope === 'undated' ? 'active' : ''}" data-scope="undated">
+            <span class="act-kpi-label">No Date</span>
+            <span class="act-kpi-val">${counts.undated}</span>
+            <span class="act-kpi-sub">No date recorded</span>
           </button>
-          <button type="button" class="act-kpi-card ${filters.scope === 'scheduled' ? 'active' : ''}" data-scope="scheduled">
-            <span class="act-kpi-label" style="color:#059669;">Scheduled</span>
-            <span class="act-kpi-val" style="color:#059669;">${counts.scheduled}</span>
-            <span class="act-kpi-sub">With target date</span>
+          <button type="button" class="act-kpi-card ${filters.scope === 'assigned' ? 'active' : ''}" data-scope="assigned">
+            <span class="act-kpi-label" style="color:#059669;">Assigned</span>
+            <span class="act-kpi-val" style="color:#059669;">${counts.assigned}</span>
+            <span class="act-kpi-sub">${uniqueOwners.length} distinct owner${uniqueOwners.length === 1 ? '' : 's'}</span>
           </button>
-          <button type="button" class="act-kpi-card ${filters.scope === 'unscheduled' ? 'active' : ''}" data-scope="unscheduled">
-            <span class="act-kpi-label">Unscheduled</span>
-            <span class="act-kpi-val">${counts.unscheduled}</span>
-            <span class="act-kpi-sub">No date set yet</span>
+          <button type="button" class="act-kpi-card ${filters.scope === 'unassigned' ? 'active' : ''}" data-scope="unassigned">
+            <span class="act-kpi-label" style="color:#64748b;">Unassigned</span>
+            <span class="act-kpi-val">${counts.unassigned}</span>
+            <span class="act-kpi-sub">No owner set</span>
           </button>
         </div>
 
+        ${allActions.length > 0 ? `
+          <!-- 3-Column Action Insights Panel -->
+          <div class="act-insights-grid">
+            <!-- Insight 1: Top Owners -->
+            <div class="act-insight-card">
+              <div class="act-insight-head">
+                <span class="act-insight-title">👥 Top Owners</span>
+                <span class="act-insight-meta">${uniqueOwners.length} named</span>
+              </div>
+              <div class="act-bar-list">
+                ${topOwners.map(o => {
+                  const isUnassigned = o.owner === 'Unassigned';
+                  const isActive = isUnassigned ? filters.scope === 'unassigned' : filters.owner === o.owner;
+                  return `
+                    <button type="button" class="act-bar-row ${isActive ? 'active' : ''}" data-insight-owner="${this.escapeHtml(isUnassigned ? '__unassigned__' : o.owner)}" title="Filter by ${this.escapeHtml(o.owner)}">
+                      <div class="act-bar-label-row">
+                        <span class="act-bar-name">${this.escapeHtml(o.owner)}</span>
+                        <span class="act-bar-count">${o.count} <small>(${o.pct}%)</small></span>
+                      </div>
+                      <div class="act-bar-track">
+                        <div class="act-bar-fill ${isUnassigned ? 'is-muted' : ''}" style="width:${Math.max(4, o.pct)}%;"></div>
+                      </div>
+                    </button>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            <!-- Insight 2: Action Types -->
+            <div class="act-insight-card">
+              <div class="act-insight-head">
+                <span class="act-insight-title">🏷️ Action Types</span>
+                <span class="act-insight-meta">${uniqueTypes.length} distinct</span>
+              </div>
+              ${topTypes.length === 0 ? `
+                <div class="act-insight-empty">No action types recorded yet.</div>
+              ` : `
+                <div class="act-chip-cloud">
+                  ${topTypes.map(t => `
+                    <button type="button" class="act-type-chip ${filters.actionType === t.type ? 'active' : ''}" data-insight-type="${this.escapeHtml(t.type)}" title="Filter by ${this.escapeHtml(t.type)}">
+                      <span>${this.escapeHtml(t.type)}</span>
+                      <strong>${t.count}</strong>
+                    </button>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+
+            <!-- Insight 3: Date & Coverage Insights -->
+            <div class="act-insight-card">
+              <div class="act-insight-head">
+                <span class="act-insight-title">🗓️ Date &amp; Coverage</span>
+                <span class="act-insight-meta">${uniqueProjectsCovered.size} project${uniqueProjectsCovered.size === 1 ? '' : 's'}</span>
+              </div>
+              <div class="act-coverage-strip">
+                <div class="act-cov-pill">
+                  <strong>${assignedPct}%</strong>
+                  <span>Assigned</span>
+                </div>
+                <div class="act-cov-pill">
+                  <strong>${datedPct}%</strong>
+                  <span>With Date</span>
+                </div>
+                <div class="act-cov-pill">
+                  <strong>${uniqueDocs.size}</strong>
+                  <span>Documents</span>
+                </div>
+              </div>
+              ${(topMonths.length > 0 || customTextCount > 0) ? `
+                <div class="act-period-label">Reference Date Periods</div>
+                <div class="act-chip-cloud">
+                  ${topMonths.map(m => `
+                    <button type="button" class="act-month-chip ${filters.monthKey === m.key ? 'active' : ''}" data-insight-month="${this.escapeHtml(m.key)}">
+                      <span>${this.escapeHtml(m.label)}</span>
+                      <strong>${m.count}</strong>
+                    </button>
+                  `).join('')}
+                  ${customTextCount > 0 ? `
+                    <button type="button" class="act-month-chip ${filters.monthKey === '__custom__' ? 'active' : ''}" data-insight-month="__custom__">
+                      <span>Custom Text</span>
+                      <strong>${customTextCount}</strong>
+                    </button>
+                  ` : ''}
+                </div>
+              ` : `<div class="act-insight-empty" style="margin-top:8px;">All actions currently have no reference date.</div>`}
+            </div>
+          </div>
+        ` : ''}
+
         <div class="card" style="margin-bottom:16px;">
           <div class="card-body act-filter-bar">
-            <input type="text" id="act-filter-search" class="form-control form-control-sm" placeholder="Search action, owner, doc, project..." value="${this.escapeHtml(filters.search)}" style="flex:1 1 220px;">
+            <input type="text" id="act-filter-search" class="form-control form-control-sm" placeholder="Search action, owner, doc, project, date..." value="${this.escapeHtml(filters.search)}" style="flex:1 1 220px;">
             <select id="act-filter-project" class="form-control form-control-sm" style="width:auto;min-width:150px;">
               <option value="">All Projects</option>
               <option value="__unassigned__" ${filters.projectId === '__unassigned__' ? 'selected' : ''}>Unassigned</option>
@@ -2354,13 +2997,14 @@
               <option value="">All Action Types</option>
               ${uniqueTypes.map(t => `<option value="${this.escapeHtml(t)}" ${filters.actionType === t ? 'selected' : ''}>${this.escapeHtml(t)}</option>`).join('')}
             </select>
-            <select id="act-filter-sort" class="form-control form-control-sm" style="width:auto;min-width:145px;">
-              <option value="date_asc" ${sortMode === 'date_asc' ? 'selected' : ''}>Date (Soonest)</option>
+            <select id="act-filter-sort" class="form-control form-control-sm" style="width:auto;min-width:150px;">
+              <option value="date_asc" ${sortMode === 'date_asc' ? 'selected' : ''}>Date (Earliest)</option>
               <option value="date_desc" ${sortMode === 'date_desc' ? 'selected' : ''}>Date (Latest)</option>
               <option value="owner" ${sortMode === 'owner' ? 'selected' : ''}>Owner (A–Z)</option>
               <option value="doc" ${sortMode === 'doc' ? 'selected' : ''}>Document (A–Z)</option>
+              <option value="type" ${sortMode === 'type' ? 'selected' : ''}>Action Type (A–Z)</option>
             </select>
-            <button type="button" class="btn btn-outline btn-sm" id="btn-act-clear-filters">Reset</button>
+            <button type="button" class="btn btn-outline btn-sm" id="btn-act-clear-filters" ${hasActiveFilters ? '' : 'disabled'}>Reset</button>
           </div>
         </div>
 
@@ -2370,17 +3014,17 @@
               <div style="padding:48px 24px;text-align:center;color:var(--text-muted);">
                 <div style="font-size:2rem;margin-bottom:8px;">📅</div>
                 <div style="font-weight:700;font-size:1rem;color:var(--text-color);margin-bottom:4px;">${allActions.length === 0 ? 'No breakdown actions yet' : 'No actions match your filters'}</div>
-                <div style="font-size:0.86rem;margin-bottom:14px;">${allActions.length === 0 ? 'Create a Breakdown or Hybrid document to track owners, action types, and target dates here.' : 'Try clearing filters or selecting a different scope card above.'}</div>
+                <div style="font-size:0.86rem;margin-bottom:14px;">${allActions.length === 0 ? 'Create a Breakdown or Hybrid document to track owners, action types, and reference dates here.' : 'Try clearing filters or selecting a different scope card above.'}</div>
                 ${allActions.length === 0 ? `<button type="button" class="btn btn-primary btn-sm" id="btn-act-empty-new">+ Create Breakdown</button>` : `<button type="button" class="btn btn-outline btn-sm" id="btn-act-empty-clear">Clear Filters</button>`}
               </div>
             ` : `
               <table class="table-custom act-table">
                 <thead>
                   <tr>
-                    <th style="width:210px;">Date &amp; Urgency</th>
+                    <th style="width:170px;">Action Date</th>
                     <th>WBS &amp; Action Item</th>
                     <th>Document &amp; Project</th>
-                    <th style="width:150px;">Owner</th>
+                    <th style="width:155px;">Owner</th>
                     <th style="width:140px;">Action Type</th>
                     <th style="width:92px;text-align:right;">Go</th>
                   </tr>
@@ -2389,9 +3033,15 @@
                   ${filtered.map(a => `
                     <tr>
                       <td>
-                        <div style="display:flex;flex-direction:column;gap:4px;">
-                          <span class="act-date-pill ${pillClass(a.dateInfo.bucket)}">${this.escapeHtml(a.dateInfo.label)}</span>
-                          <input type="date" class="form-control form-control-sm act-inline-date" value="${this.escapeHtml(a.dateInfo.iso || '')}" data-doc-id="${this.escapeHtml(a.docId)}" data-item-id="${this.escapeHtml(a.itemId)}" title="Edit target action date inline">
+                        <div class="act-date-info-cell">
+                          ${a.dateInfo.isStandardDate ? `
+                            <span class="act-date-badge is-calendar">📅 ${this.escapeHtml(a.dateInfo.displayDate)}</span>
+                            <span class="act-date-iso">${this.escapeHtml(a.dateInfo.iso)}</span>
+                          ` : a.dateInfo.bucket === 'custom' ? `
+                            <span class="act-date-badge is-custom">📝 ${this.escapeHtml(a.dateInfo.displayDate)}</span>
+                          ` : `
+                            <span class="act-date-badge is-empty">No date</span>
+                          `}
                         </div>
                       </td>
                       <td>
@@ -2407,7 +3057,7 @@
                         </button>
                         <div style="margin-top:4px;display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
                           <span class="badge badge-info" style="font-size:0.68rem;">${this.escapeHtml(a.docMode)}</span>
-                          ${a.projectName ? `<span class="badge" style="font-size:0.68rem;background:${this.escapeHtml(a.projectColor)}22;color:${this.escapeHtml(a.projectColor)};border:1px solid ${this.escapeHtml(a.projectColor)}44;">${this.escapeHtml(a.projectIcon)} ${this.escapeHtml(a.projectName)}</span>` : ''}
+                          ${a.projectName ? `<span class="doc-project-pill" style="border-color:${this.escapeHtml(a.projectColor)}55;background:${this.escapeHtml(a.projectColor)}14;">${this.renderProjectAvatarHtml({ name: a.projectName, icon: a.projectIcon, iconImage: a.projectImage, color: a.projectColor }, 'xs')} ${this.escapeHtml(a.projectName)}</span>` : ''}
                         </div>
                       </td>
                       <td>${a.owner ? `<span class="act-owner-chip">${this.escapeHtml(a.owner)}</span>` : '<span style="color:var(--text-muted);font-size:0.8rem;">Unassigned</span>'}</td>
@@ -2430,6 +3080,36 @@
       container.querySelectorAll('.act-kpi-card').forEach(btn => {
         btn.addEventListener('click', () => {
           filters.scope = btn.dataset.scope || 'all';
+          refresh();
+        });
+      });
+
+      container.querySelectorAll('[data-insight-owner]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.insightOwner;
+          if (val === '__unassigned__') {
+            filters.owner = '';
+            filters.scope = filters.scope === 'unassigned' ? 'all' : 'unassigned';
+          } else {
+            filters.scope = filters.scope === 'unassigned' ? 'all' : filters.scope;
+            filters.owner = filters.owner === val ? '' : val;
+          }
+          refresh();
+        });
+      });
+
+      container.querySelectorAll('[data-insight-type]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.insightType;
+          filters.actionType = filters.actionType === val ? '' : val;
+          refresh();
+        });
+      });
+
+      container.querySelectorAll('[data-insight-month]').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const val = btn.dataset.insightMonth;
+          filters.monthKey = filters.monthKey === val ? '' : val;
           refresh();
         });
       });
@@ -2457,7 +3137,7 @@
       container.querySelector('#act-filter-sort')?.addEventListener('change', (e) => { filters.sort = e.target.value; refresh(); });
 
       const clearAll = () => {
-        this._actionTrackerFilters = { scope: 'all', search: '', projectId: '', owner: '', actionType: '', sort: 'date_asc' };
+        this._actionTrackerFilters = { scope: 'all', search: '', projectId: '', owner: '', actionType: '', monthKey: '', sort: 'date_asc' };
         refresh();
       };
       container.querySelector('#btn-act-clear-filters')?.addEventListener('click', clearAll);
@@ -2473,36 +3153,19 @@
         });
       });
 
-      container.querySelectorAll('.act-inline-date').forEach(input => {
-        input.addEventListener('change', async (e) => {
-          const docId = e.target.dataset.docId;
-          const itemId = e.target.dataset.itemId;
-          const newVal = e.target.value || '';
-          const doc = (this.documents || []).find(d => d.id === docId);
-          if (!doc || !doc.breakdown || !Array.isArray(doc.breakdown.items)) return;
-          const item = this._findBreakdownItemById(doc.breakdown.items, itemId);
-          if (!item) return;
-          item.actionDate = newVal;
-          doc.updatedAt = new Date().toISOString();
-          await this.dbPut('documents', doc);
-          this.updateSidebarBadges?.();
-          this.showToast(newVal ? `Updated action date to ${newVal}` : 'Cleared action date', 'success');
-          refresh();
-        });
-      });
-
       container.querySelector('#btn-export-actions-csv')?.addEventListener('click', () => {
-        const header = ['WBS', 'Title', 'Owner', 'Action Type', 'Action Date', 'Urgency', 'Document', 'Project'];
+        const header = ['WBS', 'Title', 'Owner', 'Action Type', 'Action Date', 'Date Status', 'Document', 'Project'];
         const csvLines = [header.join(',')];
         const esc = (v) => `"${String(typeof this.sanitizeCsv === 'function' ? this.sanitizeCsv(v) : (v || '')).replace(/"/g, '""')}"`;
         filtered.forEach(a => {
+          const dateStatus = a.dateInfo.isStandardDate ? 'Dated' : (a.dateInfo.bucket === 'custom' ? 'Custom Text' : 'No Date');
           csvLines.push([
             esc(a.wbs),
             esc(a.title),
             esc(a.owner),
             esc(a.actionType),
-            esc(a.actionDate),
-            esc(a.dateInfo.label),
+            esc(a.dateInfo.isStandardDate ? a.dateInfo.iso : a.actionDate),
+            esc(dateStatus),
             esc(a.docTitle),
             esc(a.projectName || 'Unassigned')
           ].join(','));

@@ -458,7 +458,7 @@
           { group: 'Quick Actions', icon: '🎨', title: 'Custom PDF Branding & Cover Theme Studio', sub: 'Cover layout, accent color, watermark & logo', run: () => this.openPdfThemeStudioModal?.() },
           { group: 'Quick Actions', icon: '📦', title: 'Smart Export Pack (Word / Notion / Confluence / HTML)', sub: 'Export current document to wiki or .docx', run: () => { if (this.currentDoc) this.openSmartExportPackModal?.(this.currentDoc); else this.showToast('Open a Document first.', 'info'); } },
           { group: 'Quick Actions', icon: '📦', title: 'Download Full Backup', sub: 'Export all documents, SQL & breakdowns', run: () => document.getElementById('btn-quick-backup')?.click() },
-          { group: 'Quick Actions', icon: '📅', title: 'Open Action Tracker', sub: 'Track breakdown actions, owners & upcoming dates', run: () => this.navigateTo?.('action-tracker') },
+          { group: 'Quick Actions', icon: '📅', title: 'Open Action Tracker', sub: 'Overview of breakdown actions, owners & reference dates', run: () => this.navigateTo?.('action-tracker') },
           { group: 'Quick Actions', icon: '📈', title: 'Open Workspace Analytics', sub: 'View documents, projects, tables & action analytics', run: () => this.navigateTo?.('scorecards') },
           { group: 'Quick Actions', icon: '📥', title: 'Import PDF to Breakdown', sub: 'Open Breakdown Library dropzone', run: () => this.navigateTo?.('breakdown-studio', { subView: 'library' }) },
           { group: 'Quick Actions', icon: '⚙️', title: 'Open Settings', sub: 'Configure branding, profiles & backup', run: () => this.navigateTo?.('settings') }

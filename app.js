@@ -625,6 +625,10 @@
 
     getAllUserStatistics() {
       const userMap = {};
+      const projectsById = {};
+      (this.projects || []).forEach(p => {
+        if (p && p.id) projectsById[p.id] = p;
+      });
 
       const getOrCreateUser = (rawName) => {
         if (!rawName || !String(rawName).trim()) return null;
@@ -640,7 +644,10 @@
             username: trimmed,
             teams: new Set(),
             documents: [],
-            roles: new Set()
+            roles: new Set(),
+            _projectCounts: {},
+            modeCounts: { spec: 0, breakdown: 0, hybrid: 0 },
+            latestActivity: ''
           };
         } else {
           // If the new name has uppercase/title case and existing is all lowercase, improve display name
@@ -651,7 +658,24 @@
         return userMap[key];
       };
 
-      this.documents.forEach(doc => {
+      const walkBreakdownOwners = (items, docUserKeys) => {
+        if (!Array.isArray(items)) return;
+        items.forEach(item => {
+          if (!item || typeof item !== 'object') return;
+          if (item.owner) {
+            const uEntry = getOrCreateUser(item.owner);
+            if (uEntry) {
+              uEntry.roles.add('Action Owner');
+              docUserKeys.add(uEntry.key);
+            }
+          }
+          if (Array.isArray(item.children) && item.children.length > 0) {
+            walkBreakdownOwners(item.children, docUserKeys);
+          }
+        });
+      };
+
+      (this.documents || []).forEach(doc => {
         const docUserKeys = new Set();
 
         // 1. Assigned usernames
@@ -731,7 +755,16 @@
           });
         }
 
-        // Link document and team to each unique user involved in this document
+        // 8. Breakdown action item owners
+        if (doc.breakdown && Array.isArray(doc.breakdown.items)) {
+          walkBreakdownOwners(doc.breakdown.items, docUserKeys);
+        }
+
+        const docMode = (doc.docMode === 'breakdown' || doc.docMode === 'hybrid') ? doc.docMode : 'spec';
+        const docTs = String(doc.updatedAt || doc.createdAt || '');
+        const docProj = doc.projectId ? projectsById[doc.projectId] : null;
+
+        // Link document, team, mode & project to each unique user involved in this document
         docUserKeys.forEach(key => {
           const uEntry = userMap[key];
           if (uEntry) {
@@ -740,9 +773,36 @@
             }
             if (!uEntry.documents.some(d => d.id === doc.id)) {
               uEntry.documents.push(doc);
+              uEntry.modeCounts[docMode] = (uEntry.modeCounts[docMode] || 0) + 1;
+              if (docTs && docTs > uEntry.latestActivity) {
+                uEntry.latestActivity = docTs;
+              }
+              if (docProj) {
+                uEntry._projectCounts[docProj.id] = (uEntry._projectCounts[docProj.id] || 0) + 1;
+              }
             }
           }
         });
+      });
+
+      // Finalize sorted related projects array for each user
+      Object.values(userMap).forEach(uEntry => {
+        uEntry.projects = Object.keys(uEntry._projectCounts)
+          .map(pid => {
+            const p = projectsById[pid];
+            if (!p) return null;
+            return {
+              id: p.id,
+              name: p.name || 'Untitled Project',
+              icon: p.icon || '📁',
+              iconImage: p.iconImage || '',
+              color: p.color || '#5B5CE6',
+              docCount: uEntry._projectCounts[pid]
+            };
+          })
+          .filter(Boolean)
+          .sort((a, b) => b.docCount - a.docCount || a.name.localeCompare(b.name));
+        delete uEntry._projectCounts;
       });
 
       return userMap;
@@ -773,6 +833,12 @@
       }
       if (Array.isArray(doc.issues) && doc.issues.some(i => String(i.owner || '').trim().toLowerCase() === normUser)) {
         roles.add('Remediation Owner');
+      }
+      const hasBrkOwner = (items) => Array.isArray(items) && items.some(it =>
+        (it && String(it.owner || '').trim().toLowerCase() === normUser) || hasBrkOwner(it?.children)
+      );
+      if (doc.breakdown && hasBrkOwner(doc.breakdown.items)) {
+        roles.add('Action Owner');
       }
 
       return roles.size > 0 ? Array.from(roles) : ['Contributor'];
@@ -1252,7 +1318,7 @@
         'how-to-use': ['How To Use', 'Multi-Discipline Engineering Guides & Platform Manual'],
         'documents': ['Document Library', `Manage ${profile.name} Documents & Specifications`],
         'projects': ['Projects & Collections', 'Organize Documents, Breakdowns, Tags & Selective Project Packs'],
-        'action-tracker': ['Action Tracker', 'Cross-Document Breakdown Actions, Owners & Upcoming Dates'],
+        'action-tracker': ['Action Tracker', 'Cross-Document Breakdown Actions, Owners & Reference Dates'],
         'users': ['User & Team Directory', 'Explore Documents by Assigned Team Members and Author Attribution'],
         'editor': [this.currentDoc && this.currentDoc.id ? 'Edit Document' : 'Create New Document', `Author ${profile.label} Specification, Mappings & Logic`],
         'breakdown-studio': ['Breakdown Generator', 'Universal Modular Breakdown Studio — Build, Edit, Import & Export PDF Breakdowns'],
@@ -2575,128 +2641,345 @@
     // 5B. VIEW: USER & TEAM DIRECTORY
     // ====================================================================
 
+    _getUserAvatarColor(name) {
+      const palette = ['#5B5CE6', '#0EA5E9', '#10B981', '#8B5CF6', '#EC4899', '#F59E0B', '#14B8A6', '#2563EB'];
+      const s = String(name || '');
+      let hash = 0;
+      for (let i = 0; i < s.length; i++) hash = ((hash << 5) - hash) + s.charCodeAt(i);
+      return palette[Math.abs(hash) % palette.length];
+    },
+
+    _getUserRoleBadgeClass(role) {
+      const r = String(role || '').toLowerCase();
+      if (r === 'owner') return 'udir-role-owner';
+      if (r === 'author' || r === 'revision author') return 'udir-role-author';
+      if (r === 'reviewer' || r === 'approver') return 'udir-role-reviewer';
+      if (r === 'action owner' || r === 'remediation owner') return 'udir-role-action';
+      return 'udir-role-assignee';
+    },
+
+    _getUserInitials(name) {
+      const parts = String(name || '').trim().split(/[\s._-]+/).filter(Boolean);
+      if (parts.length >= 2) return (parts[0][0] + parts[1][0]).toUpperCase();
+      return String(name || '?').trim().slice(0, 2).toUpperCase();
+    },
+
+    _renderUserProjectChipHtml(proj) {
+      const color = proj.color || '#5B5CE6';
+      const avatar = this.renderProjectAvatarHtml
+        ? this.renderProjectAvatarHtml(proj, 'xs')
+        : `<span class="prj-avatar prj-avatar-xs" style="--prj-color:${this.escapeHtml(color)};">${this.escapeHtml(proj.icon || '📁')}</span>`;
+      return `
+        <button type="button" class="udir-project-chip btn-udir-open-project" data-project-id="${this.escapeHtml(proj.id)}" style="--prj-color:${this.escapeHtml(color)};" title="Open project: ${this.escapeHtml(proj.name)} (${proj.docCount} doc${proj.docCount === 1 ? '' : 's'})">
+          ${avatar}
+          <span class="udir-project-chip-name">${this.escapeHtml(proj.name)}</span>
+          <span class="udir-project-chip-cnt">${proj.docCount}</span>
+        </button>
+      `;
+    },
+
     renderUserDirectory(container) {
+      container = container || document.getElementById('main-content-view');
+      if (!container) return;
+
       const allUsersMap = this.getAllUserStatistics();
-      const userKeys = Object.keys(allUsersMap).sort((a, b) => {
-        return allUsersMap[a].username.localeCompare(allUsersMap[b].username, undefined, { sensitivity: 'base' });
+      const allUsers = Object.values(allUsersMap);
+      const allTeams = this.getAllTeams().sort((a, b) => a.localeCompare(b));
+      const allRoles = Array.from(new Set(allUsers.flatMap(u => Array.from(u.roles)))).sort((a, b) => a.localeCompare(b));
+      const linkedProjectsMap = {};
+      allUsers.forEach(u => {
+        (u.projects || []).forEach(p => {
+          linkedProjectsMap[p.id] = p;
+        });
       });
-      const allTeams = this.getAllTeams();
+      const linkedProjects = Object.values(linkedProjectsMap).sort((a, b) => a.name.localeCompare(b.name));
+
+      const st = this._userDirState || {
+        search: '',
+        team: '',
+        projectId: '',
+        role: '',
+        sort: 'docs_desc',
+        view: 'cards'
+      };
+      this._userDirState = st;
+
+      let filtered = allUsers.filter(u => {
+        if (st.team && !u.teams.has(st.team)) return false;
+        if (st.role && !u.roles.has(st.role)) return false;
+        if (st.projectId === '__none__' && (u.projects || []).length > 0) return false;
+        if (st.projectId && st.projectId !== '__none__' && !(u.projects || []).some(p => p.id === st.projectId)) return false;
+        if (st.search) {
+          const q = st.search.toLowerCase();
+          const hay = [
+            u.username,
+            Array.from(u.teams).join(' '),
+            Array.from(u.roles).join(' '),
+            (u.projects || []).map(p => p.name).join(' ')
+          ].join(' ').toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      filtered.sort((a, b) => {
+        if (st.sort === 'name_asc') return a.username.localeCompare(b.username, undefined, { sensitivity: 'base' });
+        if (st.sort === 'projects_desc') return (b.projects.length - a.projects.length) || (b.documents.length - a.documents.length) || a.username.localeCompare(b.username);
+        if (st.sort === 'recent') return String(b.latestActivity || '').localeCompare(String(a.latestActivity || '')) || (b.documents.length - a.documents.length);
+        return (b.documents.length - a.documents.length) || (b.projects.length - a.projects.length) || a.username.localeCompare(b.username);
+      });
+
+      const hasFilters = Boolean(st.search || st.team || st.projectId || st.role);
 
       container.innerHTML = `
-        <!-- Top Stats Row -->
-        <div class="grid-cols-3" style="margin-bottom: 24px;">
-          <div class="metric-tile" style="background: var(--surface-color);">
-            <div class="metric-icon-box" style="background: rgba(31,78,121,0.1); color: var(--primary-color);">👥</div>
+        <div class="udir-page">
+          <!-- Modern Header -->
+          <div class="udir-header">
             <div>
-              <div class="metric-value">${userKeys.length}</div>
-              <div class="metric-label">Total Unique Usernames</div>
+              <h2 class="udir-title">User Directory &amp; Author Attribution</h2>
+              <div class="udir-subtitle">Explore contributors, teams, attribution roles, and linked projects across your workspace</div>
+            </div>
+            <div class="udir-stat-badges">
+              <span class="udir-stat-pill"><strong>${allUsers.length}</strong> Contributor${allUsers.length === 1 ? '' : 's'}</span>
+              <span class="udir-stat-pill"><strong>${allTeams.length}</strong> Team${allTeams.length === 1 ? '' : 's'}</span>
+              <span class="udir-stat-pill"><strong>${linkedProjects.length}</strong> Linked Project${linkedProjects.length === 1 ? '' : 's'}</span>
+              <span class="udir-stat-pill"><strong>${(this.documents || []).length}</strong> Doc${(this.documents || []).length === 1 ? '' : 's'}</span>
             </div>
           </div>
-          <div class="metric-tile" style="background: var(--surface-color);">
-            <div class="metric-icon-box" style="background: rgba(16,185,129,0.1); color: var(--status-passed);">🏢</div>
-            <div>
-              <div class="metric-value">${allTeams.length}</div>
-              <div class="metric-label">Active Teams Represented</div>
-            </div>
-          </div>
-          <div class="metric-tile" style="background: var(--surface-color);">
-            <div class="metric-icon-box" style="background: rgba(68,114,196,0.1); color: var(--secondary-color);">📑</div>
-            <div>
-              <div class="metric-value">${this.documents.length}</div>
-              <div class="metric-label">Total Documents in Workspace</div>
-            </div>
-          </div>
-        </div>
 
-        <!-- User Directory Card -->
-        <div class="card">
-          <div class="card-header" style="flex-wrap: wrap; gap: 10px;">
-            <div>
-              <span class="card-title">👥 User Directory & Author Attribution</span>
-              <div style="font-size: 11px; color: var(--text-muted);">Explore all contributors across data quality specifications, teams, and author roles</div>
-            </div>
-            <div style="display: flex; gap: 10px; align-items: center;">
-              <input type="text" id="user-dir-filter" class="form-control form-control-sm" style="width: 260px;" placeholder="Filter by username, team, or role...">
+          <!-- Filter & View Toolbar -->
+          <div class="card udir-toolbar-card">
+            <div class="card-body udir-toolbar">
+              <div class="udir-search-wrap">
+                <span class="udir-search-ico">🔍</span>
+                <input type="text" id="user-dir-filter" class="form-control form-control-sm" value="${this.escapeHtml(st.search)}" placeholder="Search contributor, team, role, or project...">
+                ${st.search ? `<button type="button" class="udir-search-clear" id="btn-udir-search-clear" title="Clear search">×</button>` : ''}
+              </div>
+              <select id="udir-filter-team" class="form-control form-control-sm udir-select">
+                <option value="">All Teams</option>
+                ${allTeams.map(t => `<option value="${this.escapeHtml(t)}" ${st.team === t ? 'selected' : ''}>${this.escapeHtml(t)}</option>`).join('')}
+              </select>
+              <select id="udir-filter-project" class="form-control form-control-sm udir-select">
+                <option value="">All Projects</option>
+                <option value="__none__" ${st.projectId === '__none__' ? 'selected' : ''}>No Project Assigned</option>
+                ${linkedProjects.map(p => `<option value="${this.escapeHtml(p.id)}" ${st.projectId === p.id ? 'selected' : ''}>${this.escapeHtml(p.icon || '📁')} ${this.escapeHtml(p.name)}</option>`).join('')}
+              </select>
+              <select id="udir-filter-role" class="form-control form-control-sm udir-select">
+                <option value="">All Roles</option>
+                ${allRoles.map(r => `<option value="${this.escapeHtml(r)}" ${st.role === r ? 'selected' : ''}>${this.escapeHtml(r)}</option>`).join('')}
+              </select>
+              <select id="udir-sort" class="form-control form-control-sm udir-select">
+                <option value="docs_desc" ${st.sort === 'docs_desc' ? 'selected' : ''}>Most Documents</option>
+                <option value="name_asc" ${st.sort === 'name_asc' ? 'selected' : ''}>Name (A–Z)</option>
+                <option value="projects_desc" ${st.sort === 'projects_desc' ? 'selected' : ''}>Most Projects</option>
+                <option value="recent" ${st.sort === 'recent' ? 'selected' : ''}>Recent Activity</option>
+              </select>
+              <div class="udir-view-toggle" role="group" aria-label="View layout">
+                <button type="button" class="udir-view-btn ${st.view === 'cards' ? 'active' : ''}" data-view="cards" title="Card Grid">▦ Cards</button>
+                <button type="button" class="udir-view-btn ${st.view === 'table' ? 'active' : ''}" data-view="table" title="Table View">☰ Table</button>
+              </div>
+              ${hasFilters ? `<button type="button" class="btn btn-outline btn-sm" id="btn-udir-reset">Reset</button>` : ''}
             </div>
           </div>
-          <div class="card-body" style="padding: 0;">
-            ${userKeys.length === 0 ? `
-              <div style="padding: 32px; text-align: center; color: var(--text-muted);">
-                No users assigned to documents yet. Assign usernames to documents in the editor.
+
+          <!-- Content -->
+          ${allUsers.length === 0 ? `
+            <div class="card udir-empty-card">
+              <div class="card-body">
+                <div style="font-size:40px;margin-bottom:10px;">👥</div>
+                <h3 style="margin:0 0 6px;color:var(--text-color);">No Contributors Yet</h3>
+                <p style="margin:0 auto;max-width:460px;font-size:13px;color:var(--text-muted);">Assign owners, authors, reviewers, assignees, or breakdown action owners to any document to build your team directory automatically.</p>
               </div>
-            ` : `
-              <div class="table-responsive">
-                <table class="table-custom" id="table-user-directory">
-                  <thead>
-                    <tr>
-                      <th>User / Contributor</th>
-                      <th>Associated Team(s)</th>
-                      <th>Combined Document Roles</th>
-                      <th>Total Related Documents</th>
-                      <th>Actions</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${userKeys.map(k => {
-                      const uData = allUsersMap[k];
-                      const u = uData.username;
-                      const teamsArr = Array.from(uData.teams);
-                      const rolesArr = Array.from(uData.roles);
-                      const initials = u.slice(0, 2).toUpperCase();
-                      return `
-                        <tr class="user-dir-row" data-search="${this.escapeHtml((u + ' ' + teamsArr.join(' ') + ' ' + rolesArr.join(' ')).toLowerCase())}">
-                          <td>
-                            <div style="display: flex; align-items: center; gap: 10px;">
-                              <div class="user-avatar-circle">${initials}</div>
-                              <div>
-                                <strong>${this.escapeHtml(u)}</strong>
+            </div>
+          ` : filtered.length === 0 ? `
+            <div class="card udir-empty-card">
+              <div class="card-body">
+                <div style="font-size:34px;margin-bottom:8px;">🔎</div>
+                <h3 style="margin:0 0 6px;color:var(--text-color);">No matching contributors</h3>
+                <p style="margin:0 auto 14px;font-size:13px;color:var(--text-muted);">Adjust your search or clear filters to view all ${allUsers.length} contributor(s).</p>
+                <button type="button" class="btn btn-outline btn-sm" id="btn-udir-empty-reset">Clear Filters</button>
+              </div>
+            </div>
+          ` : st.view === 'cards' ? `
+            <div class="udir-grid">
+              ${filtered.map(u => {
+                const avatarBg = this._getUserAvatarColor(u.username);
+                const initials = this._getUserInitials(u.username);
+                const teamsArr = Array.from(u.teams);
+                const rolesArr = Array.from(u.roles);
+                const projs = u.projects || [];
+                const modeParts = [];
+                if (u.modeCounts.spec > 0) modeParts.push(`${u.modeCounts.spec} Spec`);
+                if (u.modeCounts.breakdown > 0) modeParts.push(`${u.modeCounts.breakdown} Breakdown`);
+                if (u.modeCounts.hybrid > 0) modeParts.push(`${u.modeCounts.hybrid} Hybrid`);
+                const lastDate = u.latestActivity ? new Date(u.latestActivity).toLocaleDateString(undefined, { month: 'short', day: 'numeric', year: 'numeric' }) : '';
+
+                return `
+                  <article class="udir-card">
+                    <div class="udir-card-top">
+                      <div class="udir-card-identity">
+                        <div class="udir-avatar" style="background:${avatarBg};">${this.escapeHtml(initials)}</div>
+                        <div style="min-width:0;">
+                          <h3 class="udir-name">${this.escapeHtml(u.username)}</h3>
+                          <div class="udir-teams">
+                            ${teamsArr.length > 0
+                              ? teamsArr.map(t => `<span class="udir-team-chip">${this.escapeHtml(t)}</span>`).join('')
+                              : '<span class="udir-muted-text">No team assigned</span>'}
+                          </div>
+                        </div>
+                      </div>
+                      <span class="udir-doc-count-pill" title="Total related documents">${u.documents.length} doc${u.documents.length === 1 ? '' : 's'}</span>
+                    </div>
+
+                    <div class="udir-card-block">
+                      <div class="udir-block-label">Attribution Roles</div>
+                      <div class="udir-pill-wrap">
+                        ${rolesArr.map(r => `<span class="udir-role-pill ${this._getUserRoleBadgeClass(r)}">${this.escapeHtml(r)}</span>`).join('')}
+                      </div>
+                    </div>
+
+                    <div class="udir-card-block">
+                      <div class="udir-block-label">Related Projects (${projs.length})</div>
+                      ${projs.length > 0 ? `
+                        <div class="udir-pill-wrap">
+                          ${projs.slice(0, 5).map(p => this._renderUserProjectChipHtml(p)).join('')}
+                          ${projs.length > 5 ? `<span class="udir-more-pill">+${projs.length - 5} more</span>` : ''}
+                        </div>
+                      ` : `<span class="udir-muted-text">No project assigned to related docs</span>`}
+                    </div>
+
+                    <div class="udir-card-footer">
+                      <div class="udir-card-meta">
+                        ${modeParts.length > 0 ? `<span>${modeParts.join(' · ')}</span>` : ''}
+                        ${lastDate ? `<span>${modeParts.length > 0 ? ' • ' : ''}Active ${this.escapeHtml(lastDate)}</span>` : ''}
+                      </div>
+                      <button type="button" class="btn btn-primary btn-sm btn-view-user-docs" data-user="${this.escapeHtml(u.key)}">
+                        View Docs →
+                      </button>
+                    </div>
+                  </article>
+                `;
+              }).join('')}
+            </div>
+          ` : `
+            <div class="card">
+              <div class="card-body" style="padding:0;">
+                <div class="table-responsive">
+                  <table class="table-custom udir-table" id="table-user-directory">
+                    <thead>
+                      <tr>
+                        <th>Contributor</th>
+                        <th>Team(s)</th>
+                        <th>Attribution Roles</th>
+                        <th>Related Projects</th>
+                        <th style="width:110px;">Documents</th>
+                        <th style="width:130px;text-align:right;">Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${filtered.map(u => {
+                        const avatarBg = this._getUserAvatarColor(u.username);
+                        const initials = this._getUserInitials(u.username);
+                        const teamsArr = Array.from(u.teams);
+                        const rolesArr = Array.from(u.roles);
+                        const projs = u.projects || [];
+                        return `
+                          <tr class="user-dir-row">
+                            <td>
+                              <div style="display:flex;align-items:center;gap:10px;">
+                                <div class="udir-avatar udir-avatar-sm" style="background:${avatarBg};">${this.escapeHtml(initials)}</div>
+                                <div>
+                                  <strong style="color:var(--text-color);">${this.escapeHtml(u.username)}</strong>
+                                  ${u.latestActivity ? `<div style="font-size:11px;color:var(--text-muted);">Active ${this.escapeHtml(new Date(u.latestActivity).toLocaleDateString())}</div>` : ''}
+                                </div>
                               </div>
-                            </div>
-                          </td>
-                          <td>
-                            ${teamsArr.length > 0 ? teamsArr.map(t => `<span class="parsed-col-pill" style="background: rgba(16,185,129,0.1); color: var(--status-passed);">${this.escapeHtml(t)}</span>`).join(' ') : '<span style="color: var(--text-muted); font-size: 11px;">No Team Specified</span>'}
-                          </td>
-                          <td>
-                            ${rolesArr.map(r => `<span class="badge badge-info" style="font-size: 10px; margin-right: 4px; display: inline-block; margin-bottom: 2px;">${this.escapeHtml(r)}</span>`).join('')}
-                          </td>
-                          <td>
-                            <strong style="font-size: 14px; color: var(--primary-color);">${uData.documents.length}</strong>
-                            <span style="font-size: 11px; color: var(--text-muted);">doc(s)</span>
-                          </td>
-                          <td>
-                            <button class="btn btn-primary btn-sm btn-view-user-docs" data-user="${this.escapeHtml(k)}">
-                              📂 View Documents (${uData.documents.length})
-                            </button>
-                          </td>
-                        </tr>
-                      `;
-                    }).join('')}
-                  </tbody>
-                </table>
+                            </td>
+                            <td>
+                              ${teamsArr.length > 0
+                                ? `<div class="udir-pill-wrap">${teamsArr.map(t => `<span class="udir-team-chip">${this.escapeHtml(t)}</span>`).join('')}</div>`
+                                : '<span class="udir-muted-text">—</span>'}
+                            </td>
+                            <td>
+                              <div class="udir-pill-wrap">
+                                ${rolesArr.map(r => `<span class="udir-role-pill ${this._getUserRoleBadgeClass(r)}">${this.escapeHtml(r)}</span>`).join('')}
+                              </div>
+                            </td>
+                            <td>
+                              ${projs.length > 0
+                                ? `<div class="udir-pill-wrap">${projs.map(p => this._renderUserProjectChipHtml(p)).join('')}</div>`
+                                : '<span class="udir-muted-text">—</span>'}
+                            </td>
+                            <td>
+                              <strong style="font-size:14px;color:var(--primary-color);">${u.documents.length}</strong>
+                              <span style="font-size:11px;color:var(--text-muted);">doc${u.documents.length === 1 ? '' : 's'}</span>
+                            </td>
+                            <td style="text-align:right;">
+                              <button type="button" class="btn btn-primary btn-sm btn-view-user-docs" data-user="${this.escapeHtml(u.key)}">View Docs →</button>
+                            </td>
+                          </tr>
+                        `;
+                      }).join('')}
+                    </tbody>
+                  </table>
+                </div>
               </div>
-            `}
-          </div>
+            </div>
+          `}
         </div>
       `;
 
-      // Filter input
-      const filterInput = document.getElementById('user-dir-filter');
+      const refresh = () => this.renderUserDirectory(container);
+
+      const filterInput = container.querySelector('#user-dir-filter');
       if (filterInput) {
+        let timer = null;
         filterInput.addEventListener('input', (e) => {
-          const q = e.target.value.toLowerCase().trim();
-          document.querySelectorAll('.user-dir-row').forEach(row => {
-            const rowText = row.dataset.search || '';
-            row.style.display = rowText.includes(q) ? '' : 'none';
-          });
+          st.search = e.target.value;
+          clearTimeout(timer);
+          timer = setTimeout(() => {
+            refresh();
+            const restored = container.querySelector('#user-dir-filter');
+            if (restored) {
+              restored.focus();
+              restored.setSelectionRange(restored.value.length, restored.value.length);
+            }
+          }, 120);
         });
       }
+      container.querySelector('#btn-udir-search-clear')?.addEventListener('click', () => {
+        st.search = '';
+        refresh();
+        container.querySelector('#user-dir-filter')?.focus();
+      });
+      container.querySelector('#udir-filter-team')?.addEventListener('change', (e) => { st.team = e.target.value; refresh(); });
+      container.querySelector('#udir-filter-project')?.addEventListener('change', (e) => { st.projectId = e.target.value; refresh(); });
+      container.querySelector('#udir-filter-role')?.addEventListener('change', (e) => { st.role = e.target.value; refresh(); });
+      container.querySelector('#udir-sort')?.addEventListener('change', (e) => { st.sort = e.target.value; refresh(); });
+      container.querySelectorAll('.udir-view-btn').forEach(btn => {
+        btn.addEventListener('click', () => { st.view = btn.dataset.view || 'cards'; refresh(); });
+      });
 
-      // View User Documents click
+      const resetAll = () => {
+        this._userDirState = { search: '', team: '', projectId: '', role: '', sort: 'docs_desc', view: st.view };
+        refresh();
+      };
+      container.querySelector('#btn-udir-reset')?.addEventListener('click', resetAll);
+      container.querySelector('#btn-udir-empty-reset')?.addEventListener('click', resetAll);
+
+      container.querySelectorAll('.btn-udir-open-project').forEach(btn => {
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation();
+          const pid = btn.dataset.projectId;
+          if (!pid) return;
+          this._activeProjectId = pid;
+          this.navigateTo('projects');
+        });
+      });
+
       container.querySelectorAll('.btn-view-user-docs').forEach(b => {
-        b.onclick = (e) => {
-          const u = e.currentTarget.dataset.user;
-          this.showUserDocumentsModal(u);
-        };
+        b.addEventListener('click', (e) => {
+          this.showUserDocumentsModal(e.currentTarget.dataset.user);
+        });
       });
     },
 
@@ -2710,71 +2993,137 @@
       }
 
       const displayName = uData.username;
-      const combinedRolesStr = Array.from(uData.roles).join(', ');
+      const avatarBg = this._getUserAvatarColor(displayName);
+      const initials = this._getUserInitials(displayName);
+      const rolesArr = Array.from(uData.roles);
+      const teamsArr = Array.from(uData.teams);
+      const projs = uData.projects || [];
+      const projMap = {};
+      (this.projects || []).forEach(p => { if (p && p.id) projMap[p.id] = p; });
+      let activeProjFilter = '';
 
+      const renderRows = (projId) => {
+        const docs = uData.documents.filter(d => !projId || (projId === '__none__' ? !d.projectId : d.projectId === projId));
+        if (docs.length === 0) {
+          return `<tr><td colspan="6" style="text-align:center;padding:24px;color:var(--text-muted);">No documents match this project filter.</td></tr>`;
+        }
+        return docs.map(doc => {
+          const docRoles = this.getUserRolesInDocument(displayName, doc);
+          const pr = doc.projectId ? projMap[doc.projectId] : null;
+          const prAvatar = pr && this.renderProjectAvatarHtml
+            ? this.renderProjectAvatarHtml(pr, 'xs')
+            : (pr ? `<span>${this.escapeHtml(pr.icon || '📁')}</span>` : '');
+          return `
+            <tr>
+              <td>
+                <strong style="color:var(--text-color);">${this.escapeHtml(doc.title || 'Untitled Document')}</strong>
+                <div style="font-size:11px;color:var(--text-muted);">${this.escapeHtml(doc.id)} &bull; v${this.escapeHtml(doc.version || '1.0')} &bull; ${this.escapeHtml(doc.docMode || 'spec')}</div>
+              </td>
+              <td>
+                ${pr
+                  ? `<span class="doc-project-pill" style="border-color:${this.escapeHtml(pr.color || '#5B5CE6')}55;background:${this.escapeHtml(pr.color || '#5B5CE6')}14;">${prAvatar} ${this.escapeHtml(pr.name)}</span>`
+                  : '<span class="udir-muted-text">—</span>'}
+              </td>
+              <td>${doc.team ? `<span class="udir-team-chip">${this.escapeHtml(doc.team)}</span>` : '<span class="udir-muted-text">—</span>'}</td>
+              <td>
+                <div class="udir-pill-wrap">
+                  ${docRoles.map(r => `<span class="udir-role-pill ${this._getUserRoleBadgeClass(r)}">${this.escapeHtml(r)}</span>`).join('')}
+                </div>
+              </td>
+              <td>${this.getStatusBadge(doc.status)}</td>
+              <td style="text-align:right;">
+                <button type="button" class="btn btn-outline btn-sm btn-user-open-doc" data-id="${this.escapeHtml(doc.id)}">Open →</button>
+              </td>
+            </tr>
+          `;
+        }).join('');
+      };
+
+      const hasUnassigned = uData.documents.some(d => !d.projectId);
       const modalHtml = `
-        <div style="margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px;">
-          <div>
-            <strong>Assigned Documents for: <span style="color: var(--primary-color);">${this.escapeHtml(displayName)}</span></strong>
-            <div style="font-size: 12px; color: var(--text-muted); margin-top: 2px;">
-              ${uData.documents.length} total document(s) &bull; Combined Roles: ${this.escapeHtml(combinedRolesStr)}
+        <div class="udir-modal-wrap">
+          <div class="udir-modal-hero">
+            <div class="udir-avatar udir-avatar-lg" style="background:${avatarBg};">${this.escapeHtml(initials)}</div>
+            <div style="flex:1;min-width:0;">
+              <div style="font-size:1.1rem;font-weight:800;color:var(--text-color);">${this.escapeHtml(displayName)}</div>
+              <div style="font-size:12px;color:var(--text-muted);margin-top:2px;">
+                ${uData.documents.length} document${uData.documents.length === 1 ? '' : 's'}
+                ${teamsArr.length > 0 ? ` &bull; Team: ${this.escapeHtml(teamsArr.join(', '))}` : ''}
+                &bull; ${projs.length} project${projs.length === 1 ? '' : 's'}
+              </div>
+              <div class="udir-pill-wrap" style="margin-top:8px;">
+                ${rolesArr.map(r => `<span class="udir-role-pill ${this._getUserRoleBadgeClass(r)}">${this.escapeHtml(r)}</span>`).join('')}
+              </div>
             </div>
           </div>
-        </div>
-        <div style="max-height: 60vh; overflow-y: auto;" class="table-responsive">
-          <table class="table-custom">
-            <thead>
-              <tr>
-                <th>Document ID & Title</th>
-                <th>Validation Type</th>
-                <th>Team</th>
-                <th>Document Roles</th>
-                <th>Status</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              ${uData.documents.map(doc => {
-                const docRoles = this.getUserRolesInDocument(displayName, doc);
-                return `
+
+          ${projs.length > 0 ? `
+            <div class="udir-modal-proj-filters" id="udir-modal-proj-filters">
+              <button type="button" class="udir-filter-chip active" data-proj-filter="">All (${uData.documents.length})</button>
+              ${projs.map(p => `
+                <button type="button" class="udir-filter-chip" data-proj-filter="${this.escapeHtml(p.id)}" style="--prj-color:${this.escapeHtml(p.color)};">
+                  ${this.renderProjectAvatarHtml ? this.renderProjectAvatarHtml(p, 'xs') : this.escapeHtml(p.icon || '📁')}
+                  <span>${this.escapeHtml(p.name)}</span>
+                  <strong>${p.docCount}</strong>
+                </button>
+              `).join('')}
+              ${hasUnassigned ? `<button type="button" class="udir-filter-chip" data-proj-filter="__none__">No Project</button>` : ''}
+            </div>
+          ` : ''}
+
+          <div style="max-height:56vh;overflow-y:auto;" class="table-responsive">
+            <table class="table-custom">
+              <thead>
                 <tr>
-                  <td>
-                    <strong>${this.escapeHtml(doc.title || 'Untitled Document')}</strong>
-                    <div style="font-size: 11px; color: var(--text-muted);">${doc.id} | v${doc.version || '1.0'}</div>
-                  </td>
-                  <td><span class="badge badge-info" style="font-size: 10px;">${this.escapeHtml(doc.validationType || 'Model Validation')}</span></td>
-                  <td>${this.escapeHtml(doc.team || 'N/A')}</td>
-                  <td>
-                    ${docRoles.map(r => `<span class="badge badge-secondary" style="font-size: 10px; margin-right: 4px; display: inline-block; margin-bottom: 2px;">${this.escapeHtml(r)}</span>`).join('')}
-                  </td>
-                  <td>${this.getStatusBadge(doc.status)}</td>
-                  <td>
-                    <button class="btn btn-outline btn-sm btn-user-open-doc" data-id="${doc.id}">✏️ Open</button>
-                  </td>
+                  <th>Document</th>
+                  <th>Project</th>
+                  <th>Team</th>
+                  <th>Roles</th>
+                  <th>Status</th>
+                  <th style="text-align:right;">Action</th>
                 </tr>
-              `;}).join('')}
-            </tbody>
-          </table>
+              </thead>
+              <tbody id="udir-modal-tbody">
+                ${renderRows('')}
+              </tbody>
+            </table>
+          </div>
         </div>
       `;
 
-      this.openModal(`Documents by: ${displayName}`, modalHtml, [
+      this.openModal(`Contributor Profile — ${displayName}`, modalHtml, [
         { label: 'Close', class: 'btn-outline', action: () => this.closeModal() }
-      ]);
+      ], { size: 'lg' });
 
-      document.querySelectorAll('.btn-user-open-doc').forEach(btn => {
-        btn.onclick = (e) => {
-          const docId = e.currentTarget.dataset.id;
-          const targetDoc = this.documents.find(d => d.id === docId);
-          if (targetDoc) {
-            this.closeModal();
-            this.currentDoc = JSON.parse(JSON.stringify(targetDoc));
-            this.currentDoc._originalId = targetDoc.id;
-            this.currentEditorTab = 'tab-meta';
-            this.navigateTo('editor');
+      const bindOpenButtons = () => {
+        document.querySelectorAll('#udir-modal-tbody .btn-user-open-doc').forEach(btn => {
+          btn.addEventListener('click', (e) => {
+            const docId = e.currentTarget.dataset.id;
+            const targetDoc = this.documents.find(d => d.id === docId);
+            if (targetDoc) {
+              this.closeModal();
+              this.currentDoc = JSON.parse(JSON.stringify(targetDoc));
+              this.currentDoc._originalId = targetDoc.id;
+              this.currentEditorTab = targetDoc.docMode === 'breakdown' ? 'tab-breakdown' : 'tab-meta';
+              this.navigateTo('editor', { activeTab: this.currentEditorTab });
+            }
+          });
+        });
+      };
+
+      document.querySelectorAll('#udir-modal-proj-filters .udir-filter-chip').forEach(chip => {
+        chip.addEventListener('click', () => {
+          activeProjFilter = chip.dataset.projFilter || '';
+          document.querySelectorAll('#udir-modal-proj-filters .udir-filter-chip').forEach(c => c.classList.toggle('active', c === chip));
+          const tbody = document.getElementById('udir-modal-tbody');
+          if (tbody) {
+            tbody.innerHTML = renderRows(activeProjFilter);
+            bindOpenButtons();
           }
-        };
+        });
       });
+
+      bindOpenButtons();
     },
 
     // ====================================================================
@@ -3683,7 +4032,7 @@
                       ${doc.pinned ? `<span title="Pinned" style="color:#f59e0b;">★</span>` : ''}
                       <strong>${this.escapeHtml(doc.title || 'Untitled')}</strong>
                       ${this.getDocModeBadgeHtml ? this.getDocModeBadgeHtml(doc) : ''}
-                      ${(() => { const pr = this.getProjectById ? this.getProjectById(doc.projectId) : null; return pr ? `<span class="doc-project-pill" style="border-color:${this.escapeHtml(pr.color || '#5B5CE6')};">${this.escapeHtml(pr.icon || '📁')} ${this.escapeHtml(pr.name)}</span>` : ''; })()}
+                      ${(() => { const pr = this.getProjectById ? this.getProjectById(doc.projectId) : null; return pr ? `<span class="doc-project-pill" style="border-color:${this.escapeHtml(pr.color || '#5B5CE6')}55;background:${this.escapeHtml(pr.color || '#5B5CE6')}14;">${this.renderProjectAvatarHtml ? this.renderProjectAvatarHtml(pr, 'xs') : this.escapeHtml(pr.icon || '📁')} ${this.escapeHtml(pr.name)}</span>` : ''; })()}
                     </div>
                     <div style="font-size: 11px; color: var(--text-muted);">${doc.id}${(doc.breakdown && Array.isArray(doc.breakdown.items) && doc.breakdown.items.length > 0 && (doc.docMode === 'breakdown' || doc.docMode === 'hybrid')) ? ` • ${doc.breakdown.items.length} breakdown items` : ''}${(Array.isArray(doc.tags) && doc.tags.length > 0) ? ` • ${doc.tags.map(t => `<span class="doc-tag-pill">#${this.escapeHtml(t)}</span>`).join(' ')}` : ''}</div>
                   </td>
@@ -10993,8 +11342,8 @@ WHERE order_id IS NULL
         }
       });
 
-      const scheduledActions = actions.filter(a => a.dateInfo && a.dateInfo.bucket !== 'unscheduled').length;
-      const overdueActions = actions.filter(a => a.dateInfo && a.dateInfo.bucket === 'overdue').length;
+      const datedActions = actions.filter(a => a.dateInfo && a.dateInfo.hasDate).length;
+      const assignedActions = actions.filter(a => Boolean(a.owner)).length;
 
       const topTables = Array.from(tableUsage.values())
         .map(entry => ({ path: entry.path, count: entry.docs.size }))
@@ -11005,11 +11354,10 @@ WHERE order_id IS NULL
       const actionTypeMap = new Map();
       actions.forEach(a => {
         const owner = a.owner || 'Unassigned';
-        if (!ownerMap.has(owner)) ownerMap.set(owner, { owner, total: 0, scheduled: 0, overdue: 0 });
+        if (!ownerMap.has(owner)) ownerMap.set(owner, { owner, total: 0, dated: 0 });
         const rec = ownerMap.get(owner);
         rec.total++;
-        if (a.dateInfo && a.dateInfo.bucket !== 'unscheduled') rec.scheduled++;
-        if (a.dateInfo && a.dateInfo.bucket === 'overdue') rec.overdue++;
+        if (a.dateInfo && a.dateInfo.hasDate) rec.dated++;
 
         if (a.actionType) {
           actionTypeMap.set(a.actionType, (actionTypeMap.get(a.actionType) || 0) + 1);
@@ -11053,7 +11401,7 @@ WHERE order_id IS NULL
               <div class="metric-value">${actions.length}</div>
               <div class="metric-label">Breakdown Actions</div>
               <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px; display: flex; align-items: center; justify-content: space-between; gap: 6px;">
-                <span>${scheduledActions} scheduled${overdueActions > 0 ? ` · <strong style="color:#dc2626;">${overdueActions} overdue</strong>` : ''}</span>
+                <span>${datedActions} with date · ${assignedActions} assigned</span>
               </div>
               <button type="button" class="btn btn-outline btn-sm" id="btn-analytics-open-actions" style="margin-top:6px;padding:2px 8px;font-size:11px;">Open Tracker →</button>
             </div>
@@ -11122,8 +11470,7 @@ WHERE order_id IS NULL
                       <span style="font-weight:700;font-size:0.86rem;">${this.escapeHtml(o.owner)}</span>
                       <div style="display:flex;gap:6px;align-items:center;">
                         <span class="badge badge-neutral">${o.total} item${o.total === 1 ? '' : 's'}</span>
-                        <span class="badge badge-info">${o.scheduled} dated</span>
-                        ${o.overdue > 0 ? `<span class="badge" style="background:rgba(239,68,68,0.14);color:#dc2626;">${o.overdue} overdue</span>` : ''}
+                        <span class="badge badge-info">${o.dated} dated</span>
                       </div>
                     </div>
                   `).join('')}
@@ -11465,7 +11812,7 @@ WHERE order_id IS NULL
               items: [
                 'Add hierarchical checklist items and sub-items with <code>owner</code>, <code>actionType</code>, and <code>actionDate</code>.',
                 'Switch between <strong>Tree</strong>, <strong>Table</strong>, and <strong>Visual Timeline / Gantt Roadmap</strong> views (group by Hierarchy, Owner, or Action Type).',
-                'Manage every upcoming or overdue item across all documents from the <strong>Cross-Document Action Tracker</strong>.'
+                'Manage every breakdown item across all documents from the <strong>Cross-Document Action Tracker</strong>.'
               ],
               tip: 'Structure Analytics inside Breakdown is optional and OFF by default — toggle it on whenever you want rollup charts.'
             },
@@ -11567,9 +11914,9 @@ WHERE order_id IS NULL
               items: [
                 'Attach follow-up recommendations and dashboard tasks as hierarchical breakdown items with owners and dates.',
                 'Switch to the <strong>Visual Timeline / Gantt Roadmap</strong> view grouped by Owner or Action Type.',
-                'Monitor due-this-week and overdue follow-ups inside the <strong>Cross-Document Action Tracker</strong>.'
+                'Review follow-up items, owners, and reference dates inside the <strong>Cross-Document Action Tracker</strong>.'
               ],
-              tip: 'You can edit target action dates inline in the Action Tracker without even opening each document.'
+              tip: 'Action dates in the Action Tracker are informational metadata and can be edited inside each document\'s Breakdown tab.'
             },
             {
               step: '05',
@@ -11668,7 +12015,7 @@ WHERE order_id IS NULL
               actionLabel: '📅 Open Action Tracker',
               items: [
                 'Review every rollout step across all projects inside the <strong>Cross-Document Action Tracker</strong>.',
-                'Filter by <strong>Overdue</strong>, <strong>Due in 7 Days</strong>, <strong>Project</strong>, <strong>Owner</strong>, or <strong>Action Type</strong>.',
+                'Filter by <strong>With Date</strong>, <strong>No Date</strong>, <strong>Assigned</strong>, <strong>Project</strong>, <strong>Owner</strong>, or <strong>Action Type</strong>.',
                 'Adjust target dates inline or click <strong>Open →</strong> to jump straight to that item inside Document Studio.'
               ],
               tip: 'Export filtered actions to formula-safe CSV to share status snapshots in standups.'
