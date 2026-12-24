@@ -1109,7 +1109,7 @@
 
       // 5. Audit logs
       this.auditLogs = await this.dbGetAll('audit');
-      if (this.auditLogs.length === 0) {
+      if (this.auditLogs.length === 0 && localStorage.getItem('DQD_AUDIT_CLEARED') !== '1') {
         await this.logAudit('System Initialized', 'Local workspace initialized with standard schema and rules', 'System');
       }
 
@@ -10970,12 +10970,37 @@ WHERE order_id IS NULL
     // 19. VIEW: AUDIT HISTORY
     // ====================================================================
 
+    async clearAuditLogs(container) {
+      if (!Array.isArray(this.auditLogs) || this.auditLogs.length === 0) {
+        this.showToast('Local Audit Trail is already empty', 'info');
+        return;
+      }
+      const confirmed = await this.showConfirmModal(
+        'Empty all local audit trail entries? This permanently clears local activity logs in this browser.',
+        'Empty Local Audit Trail',
+        'Empty Audit Trail',
+        true
+      );
+      if (!confirmed) return;
+      await this.dbClear('audit');
+      this.auditLogs = [];
+      try { localStorage.setItem('DQD_AUDIT_CLEARED', '1'); } catch (_) {}
+      this.updateSidebarBadges();
+      this.renderAudit(container || document.getElementById('main-content-view'));
+      this.showToast('Local Audit Trail emptied', 'success');
+    },
+
     renderAudit(container) {
+      container = container || document.getElementById('main-content-view');
+      const logs = Array.isArray(this.auditLogs) ? this.auditLogs : [];
       container.innerHTML = `
         <div class="card">
-          <div class="card-header">
-            <span class="card-title">Local Audit Trail</span>
-            <button class="btn btn-outline btn-sm" id="btn-export-audit">Export Audit Log (CSV)</button>
+          <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap;">
+            <span class="card-title">Local Audit Trail (${logs.length})</span>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <button type="button" class="btn btn-outline btn-sm" id="btn-export-audit" ${logs.length === 0 ? 'disabled' : ''}>Export Audit Log (CSV)</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-clear-audit" style="color: #dc2626; border-color: rgba(220, 38, 38, 0.4);" ${logs.length === 0 ? 'disabled' : ''}>🗑️ Empty Audit Trail</button>
+            </div>
           </div>
           <div class="card-body">
             <div class="alert-banner alert-warning" style="margin-bottom: 16px;">
@@ -10997,13 +11022,19 @@ WHERE order_id IS NULL
                   </tr>
                 </thead>
               <tbody>
-                ${this.auditLogs.map(a => `
+                ${logs.length === 0 ? `
+                  <tr>
+                    <td colspan="5" style="text-align: center; color: var(--text-muted); padding: 32px 16px;">
+                      No audit trail entries recorded.
+                    </td>
+                  </tr>
+                ` : logs.map(a => `
                   <tr>
                     <td>${new Date(a.timestamp).toLocaleString()}</td>
                     <td><strong>${this.escapeHtml(a.action)}</strong></td>
                     <td>${this.escapeHtml(a.details)}</td>
                     <td>${this.escapeHtml(a.actor)}</td>
-                    <td><span style="font-family: monospace;">${a.targetId || 'N/A'}</span></td>
+                    <td><span style="font-family: monospace;">${this.escapeHtml(a.targetId || 'N/A')}</span></td>
                   </tr>
                 `).join('')}
               </tbody>
@@ -11013,13 +11044,14 @@ WHERE order_id IS NULL
         </div>
       `;
 
-      document.getElementById('btn-export-audit').addEventListener('click', () => {
+      document.getElementById('btn-export-audit')?.addEventListener('click', () => {
         let csv = 'timestamp,action,details,actor,target_id\n';
-        this.auditLogs.forEach(a => {
-          csv += `"${a.timestamp}","${a.action}","${this.sanitizeCsv(a.details)}","${a.actor}","${a.targetId || ''}"\n`;
+        logs.forEach(a => {
+          csv += `"${a.timestamp}","${this.sanitizeCsv(a.action)}","${this.sanitizeCsv(a.details)}","${this.sanitizeCsv(a.actor)}","${this.sanitizeCsv(a.targetId || '')}"\n`;
         });
         this.downloadBlob(new Blob([csv], { type: 'text/csv' }), 'dqd-audit-log.csv');
       });
+      document.getElementById('btn-clear-audit')?.addEventListener('click', () => this.clearAuditLogs(container));
     },
 
     // ====================================================================

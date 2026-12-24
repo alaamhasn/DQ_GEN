@@ -2744,10 +2744,25 @@
       const branding = Object.assign({}, (profile && profile.branding) || {}, (this.config && this.config.branding) || {});
       const pdfBrand = typeof this.getPdfBrandingConfig === 'function' ? this.getPdfBrandingConfig() : {};
 
-      // Shared Modern Light SaaS Indigo-Violet Design Tokens
+      // Shared Modern Light SaaS Indigo-Violet Design Tokens (+ Full Cover Controls)
       const primaryRgb = hexToRgbTuple(pdfBrand.accentColor || branding.primaryColor, [91, 92, 230]);      // #5B5CE6
-      const secondaryRgb = hexToRgbTuple(branding.secondaryColor, [124, 111, 247]); // #7C6FF7
+      const secondaryRgb = hexToRgbTuple(pdfBrand.secondaryColor || branding.secondaryColor, [124, 111, 247]); // #7C6FF7
       const accentRgb = hexToRgbTuple(branding.accentColor, [16, 185, 129]);        // #10B981
+      const brkCoverBg = hexToRgbTuple(pdfBrand.coverBgColor || '#FFFFFF', [255, 255, 255]);
+      const brkCoverText = hexToRgbTuple(pdfBrand.coverTextColor || '#111827', [17, 24, 39]);
+      const brkIsDarkCover = (0.299 * brkCoverBg[0] + 0.587 * brkCoverBg[1] + 0.114 * brkCoverBg[2]) < 128;
+      const brkFont = (['helvetica', 'times', 'courier'].includes(pdfBrand.fontFamily) ? pdfBrand.fontFamily : 'helvetica');
+      const brkLayout = pdfBrand.coverLayout || 'executive';
+      const brkBorder = pdfBrand.borderStyle || 'none';
+      const brkEffectiveWm = typeof this.getEffectivePdfWatermark === 'function'
+        ? this.getEffectivePdfWatermark(pdfBrand)
+        : (pdfBrand.watermarkCustom || pdfBrand.watermark || '');
+      const brkEffectiveDate = typeof this.getEffectivePdfCoverDate === 'function'
+        ? this.getEffectivePdfCoverDate(pdfBrand, new Date().toISOString().slice(0, 10))
+        : new Date().toISOString().slice(0, 10);
+      const brkTitleSize = pdfBrand.titleScale === 'xl' ? 24 : (pdfBrand.titleScale === 'large' ? 20 : 17);
+      const brkLogoMaxH = pdfBrand.logoSize === 'lg' ? 38 : (pdfBrand.logoSize === 'sm' ? 20 : 28);
+      const brkHasCustomLogo = Boolean(pdfBrand.logoDataUrl && pdfBrand.logoDataUrl.startsWith('data:image/'));
       const deepNavyHeader = [47, 46, 97];      // #2F2E61
       const lavenderBg = [238, 240, 254];       // #EEF0FE
       const lavenderSoft = [224, 227, 252];     // #E0E3FC
@@ -3025,112 +3040,291 @@
       };
 
       // ================================================================
-      // PAGE 1: CLEAN WHITE SAAS HEADER BAR
+      // PAGE 1: COVER BACKGROUND, FRAME & HEADER BAR (FULL COVER CONTROL)
       // ================================================================
-      drawBrandLogoBars(margin, 20);
+      const drawBrkLogo = (lx, ly, maxH, maxW) => {
+        if (!brkHasCustomLogo) return 0;
+        try {
+          const fmt = pdfBrand.logoDataUrl.includes('image/jpeg') ? 'JPEG' : 'PNG';
+          let props = null;
+          try { props = pdf.getImageProperties(pdfBrand.logoDataUrl); } catch (_) {}
+          const aspect = (props && props.width > 0) ? (props.height / props.width) : 1;
+          let h = maxH;
+          let w = h / (aspect || 1);
+          if (maxW && w > maxW) { w = maxW; h = w * aspect; }
+          pdf.addImage(pdfBrand.logoDataUrl, fmt, lx, ly + (maxH - h) / 2, w, h);
+          return w;
+        } catch (_) { return 0; }
+      };
+
+      const brkIsBoldBanner = brkLayout === 'bold-banner';
+      const brkIsSplitHero = brkLayout === 'split-hero';
+      const brkBgIsNonWhite = (brkCoverBg[0] !== 255 || brkCoverBg[1] !== 255 || brkCoverBg[2] !== 255);
+      if (brkBgIsNonWhite) {
+        pdf.setFillColor(brkCoverBg[0], brkCoverBg[1], brkCoverBg[2]);
+        pdf.rect(0, 0, pageWidth, pageHeight, 'F');
+      }
+      if (pdfBrand.coverBgImageDataUrl && typeof pdfBrand.coverBgImageDataUrl === 'string' && pdfBrand.coverBgImageDataUrl.startsWith('data:image/')) {
+        try {
+          const bgFmt = pdfBrand.coverBgImageDataUrl.includes('image/jpeg') ? 'JPEG' : 'PNG';
+          const op = Math.max(0.04, Math.min(0.85, Number(pdfBrand.coverBgOpacity) || 0.16));
+          pdf.saveGraphicsState();
+          if (typeof pdf.GState === 'function' && typeof pdf.setGState === 'function') {
+            pdf.setGState(new pdf.GState({ opacity: op }));
+          }
+          pdf.addImage(pdfBrand.coverBgImageDataUrl, bgFmt, 0, 0, pageWidth, pageHeight);
+          pdf.restoreGraphicsState();
+        } catch (_) { try { pdf.restoreGraphicsState(); } catch (__) {} }
+      }
+      if (brkBorder === 'top-bar') {
+        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.rect(0, 0, pageWidth, 8, 'F');
+        pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+        pdf.rect(pageWidth * 0.62, 0, pageWidth * 0.38, 8, 'F');
+      } else if (brkBorder === 'left-bar') {
+        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.rect(0, 0, 10, pageHeight, 'F');
+      } else if (brkBorder === 'full-frame') {
+        pdf.setDrawColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.setLineWidth(2);
+        pdf.roundedRect(14, 14, pageWidth - 28, pageHeight - 28, 6, 6, 'S');
+      } else if (brkBorder === 'corner-accent') {
+        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.triangle(pageWidth - 95, 0, pageWidth, 0, pageWidth, 95, 'F');
+        pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+        pdf.triangle(0, pageHeight - 95, 0, pageHeight, 95, pageHeight, 'F');
+      } else if (brkLayout === 'minimal') {
+        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.rect(0, 0, 9, pageHeight, 'F');
+      }
+
+      const brkBannerH = brkIsBoldBanner ? (168 + (pdfBrand.coverSubtitleOverride ? 16 : 0)) : 0;
+      if (brkIsBoldBanner) {
+        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.rect(0, 0, pageWidth, brkBannerH, 'F');
+        pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+        pdf.rect(0, brkBannerH - 5, pageWidth, 5, 'F');
+      }
+      if (brkIsSplitHero) {
+        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.rect(0, 0, 26, pageHeight, 'F');
+        pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+        pdf.rect(22, 0, 4, pageHeight, 'F');
+      }
+
       const wsName = pdfBrand.headerBrand || profile.name || 'Data Workspace Hub';
-      const wsSub = profile.subtitle || 'Analytics Command Center';
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(10.5);
-      pdf.setTextColor(inkDark[0], inkDark[1], inkDark[2]);
-      pdf.text(pdf.splitTextToSize(wsName, 112)[0] || wsName, margin + 26, 31);
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(6.8);
-      pdf.setTextColor(inkMuted[0], inkMuted[1], inkMuted[2]);
-      pdf.text(pdf.splitTextToSize(wsSub, 112)[0] || wsSub, margin + 26, 40.5);
+      const wsSub = pdfBrand.headerSubtitle || profile.subtitle || 'Analytics Command Center';
+      const brkHdrInk = brkIsBoldBanner ? [255, 255, 255] : (brkIsDarkCover ? brkCoverText : inkDark);
+      const brkHdrMuted = brkIsBoldBanner ? [226, 232, 240] : (brkIsDarkCover ? [148, 163, 184] : inkMuted);
+      const brkLeft = brkIsSplitHero ? margin + 12 : margin;
 
-      // Divider between workspace lockup & Breakdown Studio lockup
-      const divX = margin + 140;
-      pdf.setDrawColor(borderLight[0], borderLight[1], borderLight[2]);
-      pdf.setLineWidth(0.8);
-      pdf.line(divX, 22, divX, 44);
+      let y = 70;
+      if (brkLayout === 'centered-minimal') {
+        // Centered Clean cover: ONLY Logo + Header/Title + Accent Rule + Description centered on Page 1
+        const cLogoH = pdfBrand.logoSize === 'lg' ? 64 : (pdfBrand.logoSize === 'sm' ? 34 : 48);
+        const cTitleStr = pdfBrand.coverTitleOverride || brk.title || 'Untitled Breakdown';
+        const cTitleSz = Math.max(22, brkTitleSize + 3);
+        const cDescStr = pdfBrand.coverSubtitleOverride || brk.summary || '';
 
-      pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
-      pdf.roundedRect(divX + 12, 22, 22, 22, 5, 5, 'F');
-      drawCubeIcon(divX + 16, 26, 14, primaryRgb);
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(8.5);
-      pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.text('Breakdown Studio', divX + 40, 31);
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(6.6);
-      pdf.setTextColor(inkMuted[0], inkMuted[1], inkMuted[2]);
-      pdf.text('Editable & Modular Reports', divX + 40, 40.5);
+        pdf.setFont(brkFont, 'bold');
+        pdf.setFontSize(cTitleSz);
+        const cTitleLines = pdf.splitTextToSize(cTitleStr, contentWidth * 0.84).slice(0, 3);
+        const cTitleLineH = cTitleSz + 5;
+        const cTitleBlockH = cTitleLines.length * cTitleLineH;
 
-      // Right version status badge (mint emerald pill)
-      const rightBadgeText = hasBlock('analytics')
-        ? `v${brk.version || '1.0'}  |  ${stats.totalItems} items`
-        : `v${brk.version || '1.0'}  |  ${brk.status || 'Active'}`;
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(7.2);
-      const rbW = pdf.getTextWidth(rightBadgeText) + 23;
-      drawPillBadge(pageWidth - margin - rbW, 25, rightBadgeText, [236, 253, 245], [4, 120, 87], [16, 185, 129], 7.2);
+        pdf.setFont(brkFont, 'normal');
+        pdf.setFontSize(10.5);
+        const cDescLines = cDescStr ? pdf.splitTextToSize(cDescStr, contentWidth * 0.76).slice(0, 6) : [];
+        const cDescLineH = 15;
+        const cDescBlockH = cDescLines.length > 0 ? (18 + cDescLines.length * cDescLineH) : 0;
 
-      // Hairline bottom border for header
-      pdf.setDrawColor(238, 240, 246);
-      pdf.setLineWidth(0.8);
-      pdf.line(margin, 54, pageWidth - margin, 54);
+        const totalBlockH = cLogoH + 22 + cTitleBlockH + 16 + 3 + cDescBlockH;
+        let cy = Math.max(margin + 24, (pageHeight - totalBlockH) / 2);
+
+        if (brkHasCustomLogo) {
+          let lw = cLogoH;
+          try {
+            const props = pdf.getImageProperties(pdfBrand.logoDataUrl);
+            if (props && props.width > 0 && props.height > 0) {
+              lw = Math.min(240, cLogoH * (props.width / props.height));
+            }
+          } catch (_) {}
+          drawBrkLogo((pageWidth - lw) / 2, cy, cLogoH, 240);
+        } else {
+          drawBrandLogoBars(pageWidth / 2 - 10, cy + Math.max(0, (cLogoH - 24) / 2));
+        }
+        cy += cLogoH + 22;
+
+        pdf.setFont(brkFont, 'bold');
+        pdf.setFontSize(cTitleSz);
+        const cInk = brkIsDarkCover ? brkCoverText : inkDark;
+        pdf.setTextColor(cInk[0], cInk[1], cInk[2]);
+        cTitleLines.forEach((line, li) => {
+          pdf.text(line, pageWidth / 2, cy + Math.round(cTitleSz * 0.85) + li * cTitleLineH, { align: 'center' });
+        });
+        cy += cTitleBlockH + 16;
+
+        pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.roundedRect((pageWidth - 64) / 2, cy, 64, 3, 1.5, 1.5, 'F');
+        cy += 3;
+
+        if (cDescLines.length > 0) {
+          cy += 18;
+          pdf.setFont(brkFont, 'normal');
+          pdf.setFontSize(10.5);
+          const dInk = brkIsDarkCover ? [203, 213, 225] : inkMuted;
+          pdf.setTextColor(dInk[0], dInk[1], dInk[2]);
+          cDescLines.forEach((line, di) => {
+            pdf.text(line, pageWidth / 2, cy + 10 + di * cDescLineH, { align: 'center' });
+          });
+        }
+
+        pdf.addPage();
+        y = margin + 18;
+      } else {
+      if (pdfBrand.showTopHeaderBar !== false) {
+        let bx = brkLeft + 26;
+        if (pdfBrand.logoPosition === 'top-left' && brkHasCustomLogo) {
+          const lw = drawBrkLogo(brkLeft, 16, brkLogoMaxH, 84);
+          bx = brkLeft + Math.max(24, lw + 8);
+        } else if (pdfBrand.logoPosition === 'top-center' && brkHasCustomLogo) {
+          drawBrkLogo(pageWidth / 2 - 36, 12, brkLogoMaxH, 72);
+          bx = brkLeft;
+        } else {
+          drawBrandLogoBars(brkLeft, 20);
+        }
+
+        pdf.setFont(brkFont, 'bold');
+        pdf.setFontSize(10.5);
+        pdf.setTextColor(brkHdrInk[0], brkHdrInk[1], brkHdrInk[2]);
+        pdf.text(pdf.splitTextToSize(wsName, 120)[0] || wsName, bx, 31);
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(6.8);
+        pdf.setTextColor(brkHdrMuted[0], brkHdrMuted[1], brkHdrMuted[2]);
+        pdf.text(pdf.splitTextToSize(wsSub, 120)[0] || wsSub, bx, 40.5);
+
+        let rightEdge = pageWidth - margin;
+        if (pdfBrand.logoPosition === 'top-right' && brkHasCustomLogo) {
+          const lw = drawBrkLogo(rightEdge - 72, 16, brkLogoMaxH, 72);
+          rightEdge -= (lw + 10);
+        }
+        const rightBadgeText = pdfBrand.classificationBadge
+          ? pdfBrand.classificationBadge.toUpperCase()
+          : (hasBlock('analytics') ? `v${brk.version || '1.0'}  |  ${stats.totalItems} items` : `v${brk.version || '1.0'}  |  ${brk.status || 'Active'}`);
+        pdf.setFont('helvetica', 'bold');
+        pdf.setFontSize(7.2);
+        const rbW = pdf.getTextWidth(rightBadgeText) + 23;
+        drawPillBadge(rightEdge - rbW, 25, rightBadgeText, brkIsBoldBanner ? [255, 255, 255] : [236, 253, 245], brkIsBoldBanner ? primaryRgb : [4, 120, 87], brkIsBoldBanner ? null : [16, 185, 129], 7.2);
+
+        const hdrLineY = Math.max(54, 18 + (brkHasCustomLogo && pdfBrand.logoPosition !== 'hero' ? brkLogoMaxH : 28) + 8);
+        pdf.setDrawColor(brkIsBoldBanner ? 255 : (brkIsDarkCover ? 51 : 238), brkIsBoldBanner ? 255 : (brkIsDarkCover ? 65 : 240), brkIsBoldBanner ? 255 : (brkIsDarkCover ? 85 : 246));
+        pdf.setLineWidth(0.8);
+        pdf.line(brkLeft, hdrLineY, pageWidth - margin, hdrLineY);
+        y = hdrLineY + 16;
+      } else {
+        y = 36;
+      }
 
       // ================================================================
       // DOCUMENT HERO TITLE ROW
       // ================================================================
-      let y = 70;
+      const isBrkCenter = pdfBrand.titleAlign === 'center';
+      const showBrkIcon = pdfBrand.showHeroIcon !== false && !brkIsBoldBanner && !isBrkCenter && pdfBrand.logoPosition !== 'hero';
       const tileS = 38;
-      pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
-      pdf.roundedRect(margin, y, tileS, tileS, 8, 8, 'F');
-      drawDocIcon(margin + 10, y + 9, 20, primaryRgb);
-
-      const titleX = margin + tileS + 12;
-      const titleMaxW = contentWidth - tileS - 14;
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(17);
-      pdf.setTextColor(inkDark[0], inkDark[1], inkDark[2]);
-      const titleLines = pdf.splitTextToSize(brk.title || 'Untitled Breakdown', titleMaxW);
-      pdf.text(titleLines.slice(0, 2), titleX, y + 15);
-      const extraTitleH = titleLines.length > 1 ? 18 : 0;
-
-      // Inline Metadata Row with status pill
-      const metaY = y + 29 + extraTitleH;
-      let mx = titleX;
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.2);
-      pdf.setTextColor(inkMuted[0], inkMuted[1], inkMuted[2]);
-
-      const idTxt = `ID: ${brk.id}`;
-      pdf.text(idTxt, mx, metaY);
-      mx += pdf.getTextWidth(idTxt) + 7;
-      pdf.setDrawColor(borderLight[0], borderLight[1], borderLight[2]);
-      pdf.setLineWidth(0.7);
-      pdf.line(mx, metaY - 6, mx, metaY + 2);
-      mx += 7;
-
-      const verTxt = `Version: v${brk.version || '1.0'}`;
-      pdf.text(verTxt, mx, metaY);
-      mx += pdf.getTextWidth(verTxt) + 7;
-      pdf.line(mx, metaY - 6, mx, metaY + 2);
-      mx += 7;
-
-      const stColors = getStatusPillColors(brk.status || 'In Progress');
-      const stPill = drawPillBadge(mx, metaY - 8.5, brk.status || 'In Progress', stColors.bg, stColors.fg, stColors.dot, 6.6);
-      mx += stPill.width + 7;
-      pdf.setDrawColor(borderLight[0], borderLight[1], borderLight[2]);
-      pdf.line(mx, metaY - 6, mx, metaY + 2);
-      mx += 7;
-
-      const ownTxt = `Owner: ${brk.owner || 'Unassigned'}`;
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.2);
-      pdf.setTextColor(inkMuted[0], inkMuted[1], inkMuted[2]);
-      pdf.text(pdf.splitTextToSize(ownTxt, 110)[0] || ownTxt, mx, metaY);
-      mx += Math.min(110, pdf.getTextWidth(ownTxt)) + 7;
-
-      if (mx + 56 < pageWidth - margin) {
-        pdf.line(mx, metaY - 6, mx, metaY + 2);
-        mx += 7;
-        pdf.text(new Date().toISOString().slice(0, 10), mx, metaY);
+      if (pdfBrand.logoPosition === 'hero' && brkHasCustomLogo) {
+        drawBrkLogo(isBrkCenter ? (pageWidth / 2 - 44) : brkLeft, y, brkLogoMaxH, 96);
+        y += brkLogoMaxH + 10;
+      }
+      if (showBrkIcon) {
+        pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
+        pdf.roundedRect(brkLeft, y, tileS, tileS, 8, 8, 'F');
+        drawDocIcon(brkLeft + 10, y + 9, 20, primaryRgb);
       }
 
-      y = Math.max(y + tileS, metaY + 6) + 18;
+      const titleX = isBrkCenter ? (pageWidth / 2) : (showBrkIcon ? brkLeft + tileS + 12 : brkLeft);
+      const titleMaxW = showBrkIcon ? (contentWidth - tileS - 18) : (contentWidth - (brkIsSplitHero ? 12 : 0));
+      let ty = y;
+      if (pdfBrand.coverKicker) {
+        pdf.setFont(brkFont, 'bold');
+        pdf.setFontSize(7.8);
+        pdf.setTextColor(brkIsBoldBanner ? 226 : primaryRgb[0], brkIsBoldBanner ? 232 : primaryRgb[1], brkIsBoldBanner ? 240 : primaryRgb[2]);
+        pdf.text(pdfBrand.coverKicker.toUpperCase(), titleX, ty + 8, isBrkCenter ? { align: 'center' } : undefined);
+        ty += 13;
+      }
+
+      pdf.setFont(brkFont, 'bold');
+      pdf.setFontSize(brkTitleSize);
+      pdf.setTextColor(brkHdrInk[0], brkHdrInk[1], brkHdrInk[2]);
+      const brkTitleStr = pdfBrand.coverTitleOverride || brk.title || 'Untitled Breakdown';
+      const titleLines = pdf.splitTextToSize(brkTitleStr, titleMaxW).slice(0, 2);
+      titleLines.forEach((tl, li) => {
+        pdf.text(tl, titleX, ty + Math.round(brkTitleSize * 0.85) + li * (brkTitleSize + 2), isBrkCenter ? { align: 'center' } : undefined);
+      });
+      ty += titleLines.length * (brkTitleSize + 2) + 4;
+
+      if (pdfBrand.coverSubtitleOverride) {
+        pdf.setFont(brkFont, 'normal');
+        pdf.setFontSize(9);
+        pdf.setTextColor(brkHdrMuted[0], brkHdrMuted[1], brkHdrMuted[2]);
+        const sLines = pdf.splitTextToSize(pdfBrand.coverSubtitleOverride, titleMaxW).slice(0, 2);
+        sLines.forEach((sl, si) => pdf.text(sl, titleX, ty + 8 + si * 11, isBrkCenter ? { align: 'center' } : undefined));
+        ty += sLines.length * 11 + 4;
+      }
+
+      // Inline Metadata Row with status pill (respects showStatusPills)
+      let metaY = ty + 6;
+      if (pdfBrand.showStatusPills !== false) {
+        let mx = isBrkCenter ? Math.max(brkLeft, pageWidth / 2 - 125) : titleX;
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(7.2);
+        pdf.setTextColor(brkHdrMuted[0], brkHdrMuted[1], brkHdrMuted[2]);
+
+        const idTxt = `ID: ${brk.id}`;
+        pdf.text(idTxt, mx, metaY);
+        mx += pdf.getTextWidth(idTxt) + 7;
+        pdf.setDrawColor(borderLight[0], borderLight[1], borderLight[2]);
+        pdf.setLineWidth(0.7);
+        pdf.line(mx, metaY - 6, mx, metaY + 2);
+        mx += 7;
+
+        const verTxt = `Version: v${brk.version || '1.0'}`;
+        pdf.text(verTxt, mx, metaY);
+        mx += pdf.getTextWidth(verTxt) + 7;
+        pdf.line(mx, metaY - 6, mx, metaY + 2);
+        mx += 7;
+
+        const stColors = getStatusPillColors(brk.status || 'In Progress');
+        const stPill = drawPillBadge(mx, metaY - 8.5, brk.status || 'In Progress', stColors.bg, stColors.fg, stColors.dot, 6.6);
+        mx += stPill.width + 7;
+        pdf.setDrawColor(borderLight[0], borderLight[1], borderLight[2]);
+        pdf.line(mx, metaY - 6, mx, metaY + 2);
+        mx += 7;
+
+        const ownTxt = `Owner: ${pdfBrand.preparedByOverride || brk.owner || 'Unassigned'}`;
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(7.2);
+        pdf.setTextColor(brkHdrMuted[0], brkHdrMuted[1], brkHdrMuted[2]);
+        pdf.text(pdf.splitTextToSize(ownTxt, 110)[0] || ownTxt, mx, metaY);
+        mx += Math.min(110, pdf.getTextWidth(ownTxt)) + 7;
+
+        if (brkEffectiveDate && mx + 56 < pageWidth - margin) {
+          pdf.line(mx, metaY - 6, mx, metaY + 2);
+          mx += 7;
+          pdf.text(brkEffectiveDate, mx, metaY);
+        }
+        metaY += 8;
+      }
+
+      if (pdfBrand.preparedFor) {
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(7.5);
+        pdf.setTextColor(brkHdrMuted[0], brkHdrMuted[1], brkHdrMuted[2]);
+        pdf.text(`Prepared for: ${pdfBrand.preparedFor}`, titleX, metaY + 6, isBrkCenter ? { align: 'center' } : undefined);
+        metaY += 14;
+      }
+
+      y = brkIsBoldBanner ? (brkBannerH + 16) : (Math.max(y + (showBrkIcon ? tileS : 0), metaY) + 14);
+      }
 
       // ================================================================
       // KPI CARDS ROW (ONLY WHEN OPTIONAL ANALYTICS BLOCK IS ON)
@@ -3733,29 +3927,42 @@
         }
 
         // Optional diagonal watermark from Custom PDF Branding Studio
-        if (pdfBrand.watermark && typeof this.drawPdfWatermark === 'function') {
-          this.drawPdfWatermark(pdf, pdfBrand.watermark, pageWidth, pageHeight);
+        if (brkEffectiveWm && (!pdfBrand.watermarkOnCoverOnly || p === 1) && typeof this.drawPdfWatermark === 'function') {
+          this.drawPdfWatermark(pdf, brkEffectiveWm, pageWidth, pageHeight, {
+            angle: pdfBrand.watermarkAngle,
+            size: pdfBrand.watermarkSize,
+            darkSurface: p === 1 && brkIsDarkCover
+          });
         }
 
-        // Subtle soft lavender corner wave on bottom-left
-        pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
-        pdf.ellipse(26, pageHeight + 8, 92, 34, 'F');
+        const skipBrkFooter = (p === 1 && pdfBrand.showCoverFooter === false);
+        if (!skipBrkFooter) {
+          const isDarkP1 = (p === 1 && brkIsDarkCover);
+          if (!isDarkP1 && !(p === 1 && (brkIsSplitHero || brkLayout === 'centered-minimal'))) {
+            // Subtle soft lavender corner wave on bottom-left
+            pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
+            pdf.ellipse(26, pageHeight + 8, 92, 34, 'F');
+          }
 
-        pdf.setDrawColor(borderLight[0], borderLight[1], borderLight[2]);
-        pdf.setLineWidth(0.5);
-        pdf.line(margin, pageHeight - 28, pageWidth - margin, pageHeight - 28);
+          pdf.setDrawColor(isDarkP1 ? 51 : borderLight[0], isDarkP1 ? 65 : borderLight[1], isDarkP1 ? 85 : borderLight[2]);
+          pdf.setLineWidth(0.5);
+          pdf.line(margin, pageHeight - 28, pageWidth - margin, pageHeight - 28);
 
-        drawInfoIcon(margin + 5, pageHeight - 16, 4.2, inkMuted);
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(6.8);
-        pdf.setTextColor(inkMuted[0], inkMuted[1], inkMuted[2]);
-        pdf.text(pdfBrand.footerText || 'Editable Breakdown PDF — Re-import into Breakdown Generator to edit & re-export', margin + 13, pageHeight - 13.7);
+          const ftInk = isDarkP1 ? [148, 163, 184] : inkMuted;
+          drawInfoIcon(margin + 5, pageHeight - 16, 4.2, ftInk);
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(6.8);
+          pdf.setTextColor(ftInk[0], ftInk[1], ftInk[2]);
+          pdf.text(pdfBrand.footerText || 'Editable Breakdown PDF — Re-import into Breakdown Generator to edit & re-export', margin + 13, pageHeight - 13.7);
 
-        const pStr = `Page ${p} of ${totalPages}`;
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(7);
-        pdf.setTextColor(inkDark[0], inkDark[1], inkDark[2]);
-        pdf.text(pStr, pageWidth - margin - pdf.getTextWidth(pStr), pageHeight - 13.7);
+          if (pdfBrand.showPageNumbers !== false) {
+            const pStr = `Page ${p} of ${totalPages}`;
+            pdf.setFont('helvetica', 'bold');
+            pdf.setFontSize(7);
+            pdf.setTextColor(isDarkP1 ? 241 : inkDark[0], isDarkP1 ? 245 : inkDark[1], isDarkP1 ? 249 : inkDark[2]);
+            pdf.text(pStr, pageWidth - margin - pdf.getTextWidth(pStr), pageHeight - 13.7);
+          }
+        }
       }
 
       const filename = `BRK-${brk.id}-${new Date().toISOString().slice(0, 10)}.pdf`;

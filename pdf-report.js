@@ -253,17 +253,102 @@
 
       const pdfBrand = typeof this.getPdfBrandingConfig === 'function' ? this.getPdfBrandingConfig() : {};
       const primaryRgb = hexToRgb(pdfBrand.accentColor || branding.primaryColor, [91, 92, 230]);
-      const secondaryRgb = hexToRgb(branding.secondaryColor, [124, 111, 247]);
+      const secondaryRgb = hexToRgb(pdfBrand.secondaryColor || branding.secondaryColor, [124, 111, 247]);
       const accentRgb = hexToRgb(branding.accentColor, [16, 185, 129]);
+      const coverBgRgb = hexToRgb(pdfBrand.coverBgColor || '#FFFFFF', [255, 255, 255]);
+      const coverTextRgb = hexToRgb(pdfBrand.coverTextColor || '#111827', [17, 24, 39]);
+      const isDarkCover = (0.299 * coverBgRgb[0] + 0.587 * coverBgRgb[1] + 0.114 * coverBgRgb[2]) < 128;
+      const coverFont = (['helvetica', 'times', 'courier'].includes(pdfBrand.fontFamily) ? pdfBrand.fontFamily : 'helvetica');
+      const coverLayout = pdfBrand.coverLayout || 'executive';
+      const coverBorder = pdfBrand.borderStyle || 'none';
+      const coverEnabled = pdfBrand.coverEnabled !== false;
+      const effectiveWm = typeof this.getEffectivePdfWatermark === 'function'
+        ? this.getEffectivePdfWatermark(pdfBrand)
+        : (pdfBrand.watermarkCustom || pdfBrand.watermark || '');
+      const effectiveCoverDate = typeof this.getEffectivePdfCoverDate === 'function'
+        ? this.getEffectivePdfCoverDate(pdfBrand, new Date(doc.updatedAt || doc.createdAt || Date.now()).toISOString().slice(0, 10))
+        : new Date(doc.updatedAt || doc.createdAt || Date.now()).toISOString().slice(0, 10);
+      const logoMaxH = pdfBrand.logoSize === 'lg' ? 40 : (pdfBrand.logoSize === 'sm' ? 20 : 28);
+      const titleFontSize = pdfBrand.titleScale === 'xl' ? 25 : (pdfBrand.titleScale === 'large' ? 21 : 17);
       const deepNavyHeader = [47, 46, 97];
-      const lavenderBg = [238, 240, 254];
-      const lavenderSoft = [224, 227, 252];
+      const lavenderBg = isDarkCover ? [30, 41, 59] : [238, 240, 254];
+      const lavenderSoft = isDarkCover ? [51, 65, 85] : [224, 227, 252];
       const darkSlate = [17, 24, 39];
       const bodySlate = [51, 65, 85];
       const mutedSlate = [100, 116, 139];
       const borderSlate = [229, 231, 235];
       const cardBgSlate = [248, 249, 253];
       const codeBgSlate = [30, 41, 59];
+      const coverInk = isDarkCover ? coverTextRgb : darkSlate;
+      const coverMuted = isDarkCover ? [148, 163, 184] : mutedSlate;
+      const coverCardBg = isDarkCover ? [30, 41, 59] : cardBgSlate;
+      const coverBorderColor = isDarkCover ? [51, 65, 85] : borderSlate;
+
+      const drawCustomLogo = (logoData, lx, ly, maxH, maxW) => {
+        if (!logoData || typeof logoData !== 'string' || !logoData.startsWith('data:image/')) return 0;
+        try {
+          const fmt = logoData.includes('image/jpeg') ? 'JPEG' : 'PNG';
+          let props = null;
+          try { props = pdf.getImageProperties(logoData); } catch (_) {}
+          const aspect = (props && props.width > 0) ? (props.height / props.width) : 1;
+          let h = maxH;
+          let w = h / (aspect || 1);
+          if (maxW && w > maxW) {
+            w = maxW;
+            h = w * aspect;
+          }
+          pdf.addImage(logoData, fmt, lx, ly + (maxH - h) / 2, w, h);
+          return w;
+        } catch (_) {
+          return 0;
+        }
+      };
+
+      const drawCoverBackgroundAndBorder = () => {
+        if (!coverEnabled) return;
+        // Solid background fill when non-white (dark-executive / tinted covers)
+        if (coverBgRgb[0] !== 255 || coverBgRgb[1] !== 255 || coverBgRgb[2] !== 255) {
+          pdf.setFillColor(coverBgRgb[0], coverBgRgb[1], coverBgRgb[2]);
+          pdf.rect(0, 0, pageWidth, pageHeight, 'F');
+        }
+        // Optional full-bleed background image with opacity
+        if (pdfBrand.coverBgImageDataUrl && typeof pdfBrand.coverBgImageDataUrl === 'string' && pdfBrand.coverBgImageDataUrl.startsWith('data:image/')) {
+          try {
+            const bgFmt = pdfBrand.coverBgImageDataUrl.includes('image/jpeg') ? 'JPEG' : 'PNG';
+            const op = Math.max(0.04, Math.min(0.85, Number(pdfBrand.coverBgOpacity) || 0.16));
+            pdf.saveGraphicsState();
+            if (typeof pdf.GState === 'function' && typeof pdf.setGState === 'function') {
+              pdf.setGState(new pdf.GState({ opacity: op }));
+            }
+            pdf.addImage(pdfBrand.coverBgImageDataUrl, bgFmt, 0, 0, pageWidth, pageHeight);
+            pdf.restoreGraphicsState();
+          } catch (_) {
+            try { pdf.restoreGraphicsState(); } catch (__) {}
+          }
+        }
+        // Decorative border / frame styles
+        if (coverBorder === 'top-bar') {
+          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.rect(0, 0, pageWidth, 8, 'F');
+          pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+          pdf.rect(pageWidth * 0.62, 0, pageWidth * 0.38, 8, 'F');
+        } else if (coverBorder === 'left-bar') {
+          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.rect(0, 0, 10, pageHeight, 'F');
+        } else if (coverBorder === 'full-frame') {
+          pdf.setDrawColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.setLineWidth(2.2);
+          pdf.roundedRect(14, 14, pageWidth - 28, pageHeight - 28, 6, 6, 'S');
+        } else if (coverBorder === 'corner-accent') {
+          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.triangle(pageWidth - 95, 0, pageWidth, 0, pageWidth, 95, 'F');
+          pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+          pdf.triangle(0, pageHeight - 95, 0, pageHeight, 95, pageHeight, 'F');
+        } else if (coverLayout === 'minimal') {
+          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.rect(0, 0, 10, pageHeight, 'F');
+        }
+      };
 
       // Vector mini-icons & pill helper (WinAnsi-safe)
       const drawBrandLogoBars = (bx, by) => {
@@ -381,49 +466,6 @@
         } catch (metaErr) {}
       }
 
-      // Clean White SaaS Top Brand Header Bar
-      drawBrandLogoBars(margin, 20);
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(10);
-      pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-      const wsTitle = pdf.splitTextToSize(pdfBrand.headerBrand || profile.name || 'Data Workspace Hub', 118)[0] || 'Data Workspace Hub';
-      pdf.text(wsTitle, margin + 26, 30.5);
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(6.8);
-      pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-      pdf.text(pdf.splitTextToSize(profile.label || 'Analytics Command Center', 118)[0] || 'Command Center', margin + 26, 40);
-
-      const headerDivX = margin + 148;
-      pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-      pdf.setLineWidth(0.75);
-      pdf.line(headerDivX, 22, headerDivX, 44);
-      pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
-      pdf.roundedRect(headerDivX + 10, 22, 22, 22, 5, 5, 'F');
-      drawDocMiniIcon(headerDivX + 15.5, 27, 12, primaryRgb);
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(8.4);
-      pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.text('Document Generator', headerDivX + 38, 30.5);
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(6.5);
-      pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-      pdf.text('Enterprise Specification', headerDivX + 38, 40);
-
-      const docStatus = doc.status || 'Draft';
-      const docPriority = doc.priority || 'Medium';
-      const topBadgeStr = `v${doc.version || '1.0'}  |  ${docStatus}`;
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(7.1);
-      const topBadgeW = pdf.getTextWidth(topBadgeStr) + 22.5;
-      const topBadgeCol = (docStatus === 'Approved' || docStatus === 'Final')
-        ? { bg: [236, 253, 245], fg: [4, 120, 87], dot: [16, 185, 129] }
-        : (docStatus === 'In Review' ? { bg: [254, 243, 199], fg: [180, 83, 9], dot: [217, 119, 6] } : { bg: [224, 237, 255], fg: [37, 99, 235], dot: [59, 130, 246] });
-      drawPillBadge(pageWidth - margin - topBadgeW, 25, topBadgeStr, topBadgeCol.bg, topBadgeCol.fg, topBadgeCol.dot, 7.1);
-
-      pdf.setDrawColor(238, 240, 246);
-      pdf.setLineWidth(0.8);
-      pdf.line(margin, 54, pageWidth - margin, 54);
-
       // Resolve logo image (custom PDF Branding logo takes priority)
       let logoToDraw = null;
       if (pdfBrand.logoDataUrl && typeof pdfBrand.logoDataUrl === 'string' && pdfBrand.logoDataUrl.startsWith('data:image/')) {
@@ -464,282 +506,568 @@
         logoToDraw = window.DQD_DEFAULT_LOGO_BASE64 || this.defaultLogoBase64;
       }
 
-      // Hero Title Row (Lavender Icon Tile + Bold Title + Inline Metadata & Pills)
-      y = 70;
-      const heroTileS = 38;
-      pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
-      pdf.roundedRect(margin, y, heroTileS, heroTileS, 8, 8, 'F');
-      drawDocMiniIcon(margin + 10, y + 9, 20, primaryRgb);
+      // Apply full-bleed cover background, image overlay & decorative frame
+      drawCoverBackgroundAndBorder();
 
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(17);
-      pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-      const titleMaxWidth = contentWidth - heroTileS - 18;
-      const splitTitle = pdf.splitTextToSize(doc.title || `${profile.name || 'Technical'} Specification`, titleMaxWidth);
-      pdf.text(splitTitle.slice(0, 2), margin + heroTileS + 12, y + 15);
-      const extraDocTitleH = splitTitle.length > 1 ? 18 : 0;
-
-      // Status & Priority Badges inline
-      let statusBg = [224, 237, 255];
-      let statusFg = [37, 99, 235];
-      let statusDot = [59, 130, 246];
-      if (docStatus === 'Approved' || docStatus === 'Final') {
-        statusBg = [236, 253, 245];
-        statusFg = [4, 120, 87];
-        statusDot = [16, 185, 129];
-      } else if (docStatus === 'In Review') {
-        statusBg = [254, 243, 199];
-        statusFg = [180, 83, 9];
-        statusDot = [217, 119, 6];
-      }
-
-      let priorityBg = [238, 240, 254];
-      let priorityFg = [91, 92, 230];
-      let priorityDot = [91, 92, 230];
-      if (docPriority === 'Critical') {
-        priorityBg = [254, 226, 226];
-        priorityFg = [185, 28, 28];
-        priorityDot = [220, 38, 38];
-      } else if (docPriority === 'High') {
-        priorityBg = [255, 237, 213];
-        priorityFg = [194, 65, 12];
-        priorityDot = [234, 88, 12];
-      }
-
-      const metaRowY = y + 23 + extraDocTitleH;
-      let hmx = margin + heroTileS + 12;
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.2);
-      pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-      const docIdTxt = `ID: ${doc.id || 'DOC'}`;
-      pdf.text(docIdTxt, hmx, metaRowY + 9);
-      hmx += pdf.getTextWidth(docIdTxt) + 9;
-      const stDrawn = drawPillBadge(hmx, metaRowY, `Status: ${docStatus}`, statusBg, statusFg, statusDot, 6.6);
-      hmx += stDrawn.width + 6;
-      const prDrawn = drawPillBadge(hmx, metaRowY, `Priority: ${docPriority}`, priorityBg, priorityFg, priorityDot, 6.6);
-      hmx += prDrawn.width + 9;
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7.1);
-      pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-      if (hmx + 60 < pageWidth - margin) {
-        pdf.text(`v${doc.version || '1.0'}  |  ${new Date(doc.updatedAt || doc.createdAt || Date.now()).toISOString().slice(0, 10)}`, hmx, metaRowY + 9);
-      }
-
-      y = Math.max(y + heroTileS, metaRowY + 16) + 16;
-
-      // SECTION 0: EXECUTIVE COVER PAGE & SPECIFICATION BRIEFING
-      addBookmark('Executive Briefing & Overview');
-
-      // 1. Executive Summary & Objective Banner (Soft Lavender Card)
-      const summaryText = doc.executiveSummary || 'Enterprise specification establishing automated data quality verification criteria, SLAs, and governance controls.';
-      const splitSummary = pdf.splitTextToSize(summaryText, contentWidth - 48);
-      const summaryLineCount = Math.min(splitSummary.length, 3);
-      const summaryCardH = 42 + (summaryLineCount * 11.5) + (doc.businessObjective ? 14 : 0);
-
-      pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
-      pdf.roundedRect(margin, y, contentWidth, summaryCardH, 8, 8, 'F');
-      pdf.setFillColor(lavenderSoft[0], lavenderSoft[1], lavenderSoft[2]);
-      pdf.roundedRect(margin + contentWidth - 92, y + 6, 84, summaryCardH - 12, 8, 8, 'F');
-      pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
-      pdf.roundedRect(margin, y, contentWidth - 62, summaryCardH, 8, 8, 'F');
-
-      pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.roundedRect(margin + 10, y + 12, 3, summaryCardH - 24, 1.5, 1.5, 'F');
-
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(7.5);
-      pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.text('Executive Briefing & Business Context', margin + 20, y + 16);
-
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(8.3);
-      pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-      for (let sIdx = 0; sIdx < summaryLineCount; sIdx++) {
-        pdf.text(splitSummary[sIdx] || '', margin + 20, y + 29 + (sIdx * 11.5));
-      }
-
-      let curSummaryY = y + 29 + (summaryLineCount * 11.5);
-      if (doc.businessObjective) {
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(7.5);
-        pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-        pdf.text('Strategic Goal: ', margin + 20, curSummaryY + 4);
-
-        pdf.setFont('helvetica', 'normal');
-        pdf.setTextColor(bodySlate[0], bodySlate[1], bodySlate[2]);
-        const objSnippet = pdf.splitTextToSize(doc.businessObjective, contentWidth - 102)[0] || '';
-        pdf.text(objSnippet, margin + 78, curSummaryY + 4);
-      }
-
-      y += summaryCardH + 14;
-
-      // 2. Executive KPI Dashboard Strip (4 Hero Cards)
-      const src = doc.dataSource || {};
-      const srcEntries = (Array.isArray(src.tableEntries) && src.tableEntries.length > 0)
-        ? src.tableEntries
-        : ((Array.isArray(src.tables) ? src.tables : []).map(t => ({ catalog: src.catalog || '', schema: src.schema || '', table: t })));
-
-      const queries = (doc.sqlQueries && doc.sqlQueries.length > 0) 
-        ? doc.sqlQueries 
-        : (doc.sqlQuery ? [{ id: 'Q-1', title: 'Primary Query', dialect: doc.sqlDialect || 'SQL', query: doc.sqlQuery, notes: doc.sqlNotes || '' }] : []);
-
-      const screenshotCount = (doc.screenshots || []).length;
-      const approvalCount = (doc.approvals || []).length;
-
-      const cardGap = 9;
-      const numCards = 4;
-      const cardW = (contentWidth - ((numCards - 1) * cardGap)) / numCards;
-      const cardH = 48;
-
-      const kpiCards = [
-        { title: 'Document Status', val: docStatus, sub: `${docPriority} Priority`, tileBg: [220, 252, 231], accent: [16, 185, 129] },
-        { title: 'Data Sources', val: `${srcEntries.length} Table${srcEntries.length === 1 ? '' : 's'}`, sub: doc.businessDomain || 'Target Lineage', tileBg: [238, 240, 254], accent: primaryRgb },
-        { title: 'SQL Workbench', val: `${queries.length} ${queries.length === 1 ? 'Query' : 'Queries'}`, sub: doc.sqlDialect || 'SQL', tileBg: [224, 242, 254], accent: [14, 165, 233] },
-        { title: 'Evidence & Sign-Off', val: `${screenshotCount} Captures`, sub: `${approvalCount} Approval${approvalCount === 1 ? '' : 's'}`, tileBg: [254, 243, 199], accent: [217, 119, 6] }
-      ];
-
-      kpiCards.forEach((c, idx) => {
-        const cx = margin + (idx * (cardW + cardGap));
-        pdf.setFillColor(255, 255, 255);
-        pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-        pdf.setLineWidth(0.75);
-        pdf.roundedRect(cx, y, cardW, cardH, 8, 8, 'FD');
-
-        pdf.setFillColor(c.tileBg[0], c.tileBg[1], c.tileBg[2]);
-        pdf.roundedRect(cx + 8, y + 11, 24, 24, 6, 6, 'F');
-        pdf.setFillColor(c.accent[0], c.accent[1], c.accent[2]);
-        pdf.circle(cx + 20, y + 23, 5, 'F');
-
-        const tx = cx + 38;
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(6.5);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-        pdf.text(c.title, tx, y + 15);
-
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(10.5);
-        pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-        const splitVal = pdf.splitTextToSize(c.val, cardW - 44)[0] || '';
-        pdf.text(splitVal, tx, y + 28.5);
-
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(6);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
-        const splitSub = pdf.splitTextToSize(c.sub, cardW - 44)[0] || '';
-        pdf.text(splitSub, tx, y + 39);
-      });
-
-      y += cardH + 16;
-
-      // 3. Specification Governance & Lineage Control Matrix (Structured Table)
-      const srcPaths = srcEntries
-        .map(e => [e.catalog, e.schema, e.table].map(v => String(v || '').trim()).filter(Boolean).join('.'))
-        .filter(Boolean);
-      const coverLineage = srcPaths.length === 1
-        ? srcPaths[0]
-        : (srcPaths.length > 1 ? `${srcPaths.length} tables (${srcPaths[0]}, ...)` : 'N/A');
-      const metadataMatrix = [
-        ['Specification ID', `${doc.id} (v${doc.version || '1.0'})`, 'Target Business Domain', doc.businessDomain || 'Core Enterprise'],
-        ['Validation Type', doc.validationType || 'Model Validation', 'Execution Frequency / SLA', doc.executionFrequency || 'Daily at 02:00 UTC'],
-        ['Responsible Squad', doc.team || 'General Governance', 'Primary Data Owner', src.dataOwner || doc.owner || 'Enterprise Governance'],
-        ['Target Lineage', coverLineage, 'Assigned Reviewer', doc.reviewer || 'Lead Data Engineer'],
-        ['Authors / Assignees', (doc.usernames && doc.usernames.length > 0) ? doc.usernames.join(', ') : (doc.owner || 'Unassigned'), 'Last Certified Date', new Date(doc.updatedAt || doc.createdAt || Date.now()).toLocaleDateString()]
-      ];
-
-      pdf.autoTable({
-        startY: y,
-        head: [['Governance Control Attribute', 'Specification Value', 'Enterprise Lineage Field', 'Assigned Authority']],
-        body: metadataMatrix,
-        theme: 'plain',
-        tableLineColor: borderSlate,
-        tableLineWidth: 0.6,
-        headStyles: { fillColor: lavenderBg, textColor: darkSlate, fontSize: 7.4, fontStyle: 'bold', cellPadding: 5, lineWidth: { bottom: 0.6 }, lineColor: borderSlate },
-        styles: { fontSize: 7.4, cellPadding: 4.5, textColor: bodySlate, lineColor: borderSlate, lineWidth: { bottom: 0.5 } },
-        alternateRowStyles: { fillColor: cardBgSlate },
-        columnStyles: {
-          0: { cellWidth: 122, fontStyle: 'bold', textColor: darkSlate },
-          1: { cellWidth: 135 },
-          2: { cellWidth: 122, fontStyle: 'bold', textColor: darkSlate }
-        },
-        margin: { left: margin, right: margin }
-      });
-
-      y = pdf.lastAutoTable.finalY + 14;
-
-      // 4. Specification Section Architecture (Table of Contents Card on Cover)
-      const tocCardH = 68;
-      pdf.setFillColor(cardBgSlate[0], cardBgSlate[1], cardBgSlate[2]);
-      pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-      pdf.setLineWidth(0.75);
-      pdf.roundedRect(margin, y, contentWidth, tocCardH, 8, 8, 'FD');
-
-      pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.roundedRect(margin + 10, y + 10, 3, tocCardH - 20, 1.5, 1.5, 'F');
-
-      pdf.setFont('helvetica', 'bold');
-      pdf.setFontSize(7.5);
-      pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-      pdf.text('Specification Directory & Section Architecture', margin + 20, y + 14);
-
-      const section2Name = docProfileKey === 'data_analysis' ? 'Metrics, Dimensions & Analytical Rules'
-        : docProfileKey === 'data_engineering' ? 'Pipeline SLA, Ingestion & Operational Rules'
-        : docProfileKey === 'data_modelling' ? 'Data Architecture, Schema & Entity Rules'
-        : 'Data Quality Rules Catalog (Assertions & Criteria)';
-
+      const hasCustomLogo = Boolean(pdfBrand.logoDataUrl && pdfBrand.logoDataUrl.startsWith('data:image/'));
       const section3Name = docProfileKey === 'data_analysis' ? 'Analytical SQL Workbench & Queries'
         : docProfileKey === 'data_engineering' ? 'Transformation & Ingestion SQL Workbench'
         : docProfileKey === 'data_modelling' ? 'DDL, Schema & Modeling SQL Workbench'
         : 'SQL Assertion Workbench & Query Suite';
+      const docStatus = doc.status || 'Draft';
+      const docPriority = doc.priority || 'Medium';
+      const wsBrandName = pdfBrand.headerBrand || profile.name || 'Data Workspace Hub';
+      const wsBrandSub = pdfBrand.headerSubtitle || profile.label || 'Analytics Command Center';
+      const displayCoverTitle = pdfBrand.coverTitleOverride || doc.title || `${profile.name || 'Technical'} Specification`;
+      const displayCoverSubtitle = pdfBrand.coverSubtitleOverride || '';
+      const displayKicker = pdfBrand.coverKicker || '';
+      const displayClassBadge = pdfBrand.classificationBadge || '';
+      const displayPreparedFor = pdfBrand.preparedFor || '';
+      const displayPreparedBy = pdfBrand.preparedByOverride || doc.owner || 'Unassigned';
 
-      const section4Name = docProfileKey === 'data_analysis' ? 'Query Runs, Metric Audits & Results'
-        : docProfileKey === 'data_engineering' ? 'Pipeline Execution Runs & Performance History'
-        : docProfileKey === 'data_modelling' ? 'Schema Validation Runs & DDL Verifications'
-        : 'Verified Execution Evidence (Audits & Results)';
-
-      const section5Name = docProfileKey === 'data_analysis' ? 'Business Insights, Action Items & Issues'
-        : docProfileKey === 'data_engineering' ? 'Incident Remediation Runbooks & Operational Issues'
-        : docProfileKey === 'data_modelling' ? 'Schema Drift, Structural Gaps & Model Issues'
-        : 'Operational Remediation Runbook (CAPA & Defect Triage)';
-
-      const tocLeftCol = [
-        `§ 1. Target Table Paths & Data Source Specification`,
-        `§ 2. ${section3Name}`
-      ];
-      const tocRightCol = [
-        '§ 3. Governance, Revision History & Sign-Off Approvals'
-      ];
-      if (this.htmlToPlainText(doc.notes)) {
-        tocRightCol.push('§ 4. Notes & Technical Annotations');
+      // Status & Priority Pill colors
+      let statusBg = [224, 237, 255];
+      let statusFg = [37, 99, 235];
+      let statusDot = [59, 130, 246];
+      if (docStatus === 'Approved' || docStatus === 'Final') {
+        statusBg = [236, 253, 245]; statusFg = [4, 120, 87]; statusDot = [16, 185, 129];
+      } else if (docStatus === 'In Review') {
+        statusBg = [254, 243, 199]; statusFg = [180, 83, 9]; statusDot = [217, 119, 6];
+      }
+      let priorityBg = [238, 240, 254];
+      let priorityFg = [91, 92, 230];
+      let priorityDot = [91, 92, 230];
+      if (docPriority === 'Critical') {
+        priorityBg = [254, 226, 226]; priorityFg = [185, 28, 28]; priorityDot = [220, 38, 38];
+      } else if (docPriority === 'High') {
+        priorityBg = [255, 237, 213]; priorityFg = [194, 65, 12]; priorityDot = [234, 88, 12];
       }
 
-      pdf.setFont('helvetica', 'normal');
-      pdf.setFontSize(7);
-      pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
+      const src = doc.dataSource || {};
+      const srcEntries = (Array.isArray(src.tableEntries) && src.tableEntries.length > 0)
+        ? src.tableEntries
+        : ((Array.isArray(src.tables) ? src.tables : []).map(t => ({ catalog: src.catalog || '', schema: src.schema || '', table: t })));
+      const queries = (doc.sqlQueries && doc.sqlQueries.length > 0)
+        ? doc.sqlQueries
+        : (doc.sqlQuery ? [{ id: 'Q-1', title: 'Primary Query', dialect: doc.sqlDialect || 'SQL', query: doc.sqlQuery, notes: doc.sqlNotes || '' }] : []);
+      const screenshotCount = (doc.screenshots || []).length;
+      const approvalCount = (doc.approvals || []).length;
 
-      const halfW = (contentWidth - 32) / 2;
-      tocLeftCol.forEach((item, tIdx) => {
-        const line = pdf.splitTextToSize(item, halfW - 10)[0] || item;
-        pdf.text(line, margin + 20, y + 29 + (tIdx * 13));
-      });
-      tocRightCol.forEach((item, tIdx) => {
-        const line = pdf.splitTextToSize(item, halfW - 10)[0] || item;
-        pdf.text(line, margin + 20 + halfW + 6, y + 29 + (tIdx * 13));
-      });
+      // Active cover horizontal bounds (Split Hero shifts content to right of rail)
+      const isSplitHero = coverEnabled && coverLayout === 'split-hero';
+      const isBoldBanner = coverEnabled && coverLayout === 'bold-banner';
+      const railW = 162;
+      const cLeft = isSplitHero ? (railW + 22) : margin;
+      const cWidth = isSplitHero ? (pageWidth - cLeft - margin) : contentWidth;
 
-      // Minimal cover left accent bar when coverLayout === 'minimal'
-      if (pdfBrand.coverLayout === 'minimal') {
+      if (!coverEnabled) {
+        // Cover disabled: compact slim top header strip and flow straight to Section 1
+        if (hasCustomLogo) {
+          drawCustomLogo(pdfBrand.logoDataUrl, margin, 18, 22, 60);
+        } else {
+          drawBrandLogoBars(margin, 16);
+        }
+        pdf.setFont(coverFont, 'bold');
+        pdf.setFontSize(12);
+        pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
+        pdf.text(pdf.splitTextToSize(displayCoverTitle, contentWidth - 110)[0] || displayCoverTitle, margin + 28, 32);
+        pdf.setFont('helvetica', 'normal');
+        pdf.setFontSize(7);
+        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
+        pdf.text(`${wsBrandName}  |  ID: ${doc.id || 'DOC'}  |  v${doc.version || '1.0'}`, margin + 28, 43);
+        pdf.setDrawColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+        pdf.setLineWidth(1.5);
+        pdf.line(margin, 52, pageWidth - margin, 52);
+        y = 66;
+      } else if (coverLayout === 'centered-minimal') {
+        // Centered Clean cover: ONLY Logo + Header/Title + Accent Rule + Description centered on Page 1
+        addBookmark('Cover Page');
+        const cLogoH = pdfBrand.logoSize === 'lg' ? 64 : (pdfBrand.logoSize === 'sm' ? 34 : 48);
+        const cTitleSize = Math.max(22, titleFontSize + 3);
+        const cTitleMaxW = contentWidth * 0.84;
+        const cDescText = displayCoverSubtitle || doc.executiveSummary || doc.businessObjective || '';
+        const cDescMaxW = contentWidth * 0.76;
+
+        pdf.setFont(coverFont, 'bold');
+        pdf.setFontSize(cTitleSize);
+        const cTitleLines = pdf.splitTextToSize(displayCoverTitle, cTitleMaxW).slice(0, 3);
+        const cTitleLineH = cTitleSize + 5;
+        const cTitleBlockH = cTitleLines.length * cTitleLineH;
+
+        pdf.setFont(coverFont, 'normal');
+        pdf.setFontSize(10.5);
+        const cDescLines = cDescText ? pdf.splitTextToSize(cDescText, cDescMaxW).slice(0, 6) : [];
+        const cDescLineH = 15;
+        const cDescBlockH = cDescLines.length > 0 ? (18 + cDescLines.length * cDescLineH) : 0;
+
+        const gapLogoTitle = 22;
+        const gapTitleRule = 16;
+        const ruleH = 3;
+        const totalBlockH = cLogoH + gapLogoTitle + cTitleBlockH + gapTitleRule + ruleH + cDescBlockH;
+        let cy = Math.max(margin + 24, (pageHeight - totalBlockH) / 2);
+
+        // 1. Centered Logo
+        if (hasCustomLogo) {
+          let lw = cLogoH;
+          try {
+            const props = pdf.getImageProperties(pdfBrand.logoDataUrl);
+            if (props && props.width > 0 && props.height > 0) {
+              lw = Math.min(240, cLogoH * (props.width / props.height));
+            }
+          } catch (_) {}
+          drawCustomLogo(pdfBrand.logoDataUrl, (pageWidth - lw) / 2, cy, cLogoH, 240);
+        } else {
+          drawBrandLogoBars(pageWidth / 2 - 10, cy + Math.max(0, (cLogoH - 24) / 2));
+        }
+        cy += cLogoH + gapLogoTitle;
+
+        // 2. Centered Header / Title
+        pdf.setFont(coverFont, 'bold');
+        pdf.setFontSize(cTitleSize);
+        pdf.setTextColor(coverInk[0], coverInk[1], coverInk[2]);
+        cTitleLines.forEach((line, li) => {
+          pdf.text(line, pageWidth / 2, cy + Math.round(cTitleSize * 0.85) + li * cTitleLineH, { align: 'center' });
+        });
+        cy += cTitleBlockH + gapTitleRule;
+
+        // 3. Centered Accent Divider
         pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
-        pdf.rect(0, 0, 8, pageHeight, 'F');
-      }
+        pdf.roundedRect((pageWidth - 64) / 2, cy, 64, ruleH, 1.5, 1.5, 'F');
+        cy += ruleH;
 
-      // ====================================================================
-      // START TECHNICAL SECTIONS (Compact flows directly on Page 1)
-      // ====================================================================
-      if (pdfBrand.coverLayout === 'compact') {
-        y += tocCardH + 22;
+        // 4. Centered Description
+        if (cDescLines.length > 0) {
+          cy += 18;
+          pdf.setFont(coverFont, 'normal');
+          pdf.setFontSize(10.5);
+          const descRgb = isDarkCover ? [203, 213, 225] : mutedSlate;
+          pdf.setTextColor(descRgb[0], descRgb[1], descRgb[2]);
+          cDescLines.forEach((line, di) => {
+            pdf.text(line, pageWidth / 2, cy + 10 + di * cDescLineH, { align: 'center' });
+          });
+        }
+
+        if (pdfBrand.pageBreakAfterCover === false) {
+          y = Math.min(pageHeight - margin - 40, cy + 40);
+        } else {
+          pdf.addPage();
+          y = margin + 25;
+        }
       } else {
-        pdf.addPage();
-        y = margin + 25;
+        // Draw Split Hero left vertical brand rail
+        if (isSplitHero) {
+          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.rect(0, 0, railW, pageHeight, 'F');
+          pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+          pdf.rect(railW - 5, 0, 5, pageHeight, 'F');
+
+          let ry = 44;
+          if (hasCustomLogo) {
+            drawCustomLogo(pdfBrand.logoDataUrl, 22, ry, Math.min(44, logoMaxH + 8), railW - 44);
+            ry += Math.min(44, logoMaxH + 8) + 16;
+          } else {
+            pdf.setFillColor(255, 255, 255);
+            pdf.roundedRect(22, ry + 8, 6, 16, 2, 2, 'F');
+            pdf.roundedRect(31, ry, 6, 24, 2, 2, 'F');
+            pdf.roundedRect(40, ry + 5, 6, 19, 2, 2, 'F');
+            ry += 40;
+          }
+          pdf.setFont(coverFont, 'bold');
+          pdf.setFontSize(13);
+          pdf.setTextColor(255, 255, 255);
+          const rBrandLines = pdf.splitTextToSize(wsBrandName, railW - 44);
+          pdf.text(rBrandLines.slice(0, 3), 22, ry);
+          ry += rBrandLines.slice(0, 3).length * 16;
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(8);
+          pdf.setTextColor(226, 232, 240);
+          const rSubLines = pdf.splitTextToSize(wsBrandSub, railW - 44);
+          pdf.text(rSubLines.slice(0, 2), 22, ry);
+          ry += rSubLines.slice(0, 2).length * 12 + 12;
+
+          if (displayClassBadge) {
+            drawPillBadge(22, ry, displayClassBadge.toUpperCase(), [255, 255, 255], primaryRgb, null, 6.8);
+            ry += 28;
+          }
+
+          // Rail footer metadata
+          let rmy = pageHeight - 130;
+          pdf.setDrawColor(255, 255, 255);
+          pdf.setLineWidth(0.5);
+          pdf.line(22, rmy - 12, railW - 22, rmy - 12);
+          if (displayPreparedFor) {
+            pdf.setFont('helvetica', 'bold'); pdf.setFontSize(6.5); pdf.setTextColor(226, 232, 240);
+            pdf.text('PREPARED FOR', 22, rmy);
+            pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8); pdf.setTextColor(255, 255, 255);
+            const pf = pdf.splitTextToSize(displayPreparedFor, railW - 44).slice(0, 2);
+            pdf.text(pf, 22, rmy + 11);
+            rmy += 11 + pf.length * 10 + 6;
+          }
+          pdf.setFont('helvetica', 'bold'); pdf.setFontSize(6.5); pdf.setTextColor(226, 232, 240);
+          pdf.text('PREPARED BY', 22, rmy);
+          pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8); pdf.setTextColor(255, 255, 255);
+          pdf.text(pdf.splitTextToSize(displayPreparedBy, railW - 44).slice(0, 1), 22, rmy + 11);
+          rmy += 28;
+          if (effectiveCoverDate) {
+            pdf.setFont('helvetica', 'bold'); pdf.setFontSize(6.5); pdf.setTextColor(226, 232, 240);
+            pdf.text('DATE', 22, rmy);
+            pdf.setFont('helvetica', 'normal'); pdf.setFontSize(8); pdf.setTextColor(255, 255, 255);
+            pdf.text(effectiveCoverDate, 22, rmy + 11);
+          }
+        }
+
+        // Bold Banner top background
+        const bannerBottomY = isBoldBanner ? (176 + (displayCoverSubtitle ? 18 : 0) + (titleFontSize > 19 ? 14 : 0)) : 0;
+        if (isBoldBanner) {
+          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.rect(0, 0, pageWidth, bannerBottomY, 'F');
+          pdf.setFillColor(secondaryRgb[0], secondaryRgb[1], secondaryRgb[2]);
+          pdf.rect(0, bannerBottomY - 5, pageWidth, 5, 'F');
+        }
+
+        // Top Brand Header Bar (toggleable, skipped for split-hero since brand is in rail)
+        if (!isSplitHero && pdfBrand.showTopHeaderBar !== false) {
+          const logoPos = pdfBrand.logoPosition || 'top-left';
+          const hdrTextRgb = isBoldBanner ? [255, 255, 255] : coverInk;
+          const hdrMutedRgb = isBoldBanner ? [226, 232, 240] : coverMuted;
+
+          if (logoPos === 'top-center') {
+            if (hasCustomLogo) {
+              drawCustomLogo(pdfBrand.logoDataUrl, pageWidth / 2 - 40, 12, logoMaxH, 80);
+            } else {
+              drawBrandLogoBars(pageWidth / 2 - 10, 14);
+            }
+            pdf.setFont(coverFont, 'bold');
+            pdf.setFontSize(10);
+            pdf.setTextColor(hdrTextRgb[0], hdrTextRgb[1], hdrTextRgb[2]);
+            pdf.text(wsBrandName, pageWidth / 2, 18 + logoMaxH + 10, { align: 'center' });
+            pdf.setFont('helvetica', 'normal');
+            pdf.setFontSize(6.8);
+            pdf.setTextColor(hdrMutedRgb[0], hdrMutedRgb[1], hdrMutedRgb[2]);
+            pdf.text(wsBrandSub, pageWidth / 2, 18 + logoMaxH + 19, { align: 'center' });
+            y = 18 + logoMaxH + 28;
+          } else {
+            let brandX = margin + 26;
+            if (logoPos === 'top-left') {
+              if (hasCustomLogo) {
+                const lw = drawCustomLogo(pdfBrand.logoDataUrl, margin, 16, logoMaxH, 88);
+                brandX = margin + Math.max(24, lw + 8);
+              } else {
+                drawBrandLogoBars(margin, 20);
+              }
+            } else if (logoPos === 'hero') {
+              brandX = margin;
+            }
+            pdf.setFont(coverFont, 'bold');
+            pdf.setFontSize(10);
+            pdf.setTextColor(hdrTextRgb[0], hdrTextRgb[1], hdrTextRgb[2]);
+            pdf.text(pdf.splitTextToSize(wsBrandName, 140)[0] || wsBrandName, brandX, 30.5);
+            pdf.setFont('helvetica', 'normal');
+            pdf.setFontSize(6.8);
+            pdf.setTextColor(hdrMutedRgb[0], hdrMutedRgb[1], hdrMutedRgb[2]);
+            pdf.text(pdf.splitTextToSize(wsBrandSub, 140)[0] || wsBrandSub, brandX, 40);
+
+            // Right side: Classification badge or version pill (and logo if top-right)
+            let rightEdge = pageWidth - margin;
+            if (logoPos === 'top-right') {
+              if (hasCustomLogo) {
+                const lw = drawCustomLogo(pdfBrand.logoDataUrl, rightEdge - 72, 16, logoMaxH, 72);
+                rightEdge -= (lw + 10);
+              } else {
+                drawBrandLogoBars(rightEdge - 22, 20);
+                rightEdge -= 30;
+              }
+            }
+            if (displayClassBadge) {
+              pdf.setFont('helvetica', 'bold');
+              pdf.setFontSize(6.8);
+              const cbW = pdf.getTextWidth(displayClassBadge.toUpperCase()) + 16;
+              drawPillBadge(rightEdge - cbW, 25, displayClassBadge.toUpperCase(), isBoldBanner ? [255, 255, 255] : primaryRgb, isBoldBanner ? primaryRgb : [255, 255, 255], null, 6.8);
+            } else {
+              const topBadgeStr = `v${doc.version || '1.0'}  |  ${docStatus}`;
+              pdf.setFont('helvetica', 'bold');
+              pdf.setFontSize(7.1);
+              const topBadgeW = pdf.getTextWidth(topBadgeStr) + 22.5;
+              const topBadgeCol = (docStatus === 'Approved' || docStatus === 'Final')
+                ? { bg: [236, 253, 245], fg: [4, 120, 87], dot: [16, 185, 129] }
+                : (docStatus === 'In Review' ? { bg: [254, 243, 199], fg: [180, 83, 9], dot: [217, 119, 6] } : { bg: [224, 237, 255], fg: [37, 99, 235], dot: [59, 130, 246] });
+              drawPillBadge(rightEdge - topBadgeW, 25, topBadgeStr, topBadgeCol.bg, topBadgeCol.fg, topBadgeCol.dot, 7.1);
+            }
+            y = Math.max(54, 18 + (logoPos === 'top-left' || logoPos === 'top-right' ? logoMaxH : 28) + 8);
+          }
+          pdf.setDrawColor(isBoldBanner ? 255 : coverBorderColor[0], isBoldBanner ? 255 : coverBorderColor[1], isBoldBanner ? 255 : coverBorderColor[2]);
+          pdf.setLineWidth(0.6);
+          pdf.line(margin, y, pageWidth - margin, y);
+          y += 16;
+        } else {
+          y = isSplitHero ? 56 : 36;
+        }
+
+        // Hero Title Row
+        const isCenter = pdfBrand.titleAlign === 'center';
+        const showIcon = pdfBrand.showHeroIcon !== false && !isBoldBanner && !isCenter && pdfBrand.logoPosition !== 'hero';
+        const heroTileS = 38;
+        const heroTextX = isCenter ? (cLeft + cWidth / 2) : (showIcon ? (cLeft + heroTileS + 12) : cLeft);
+        const titleMaxWidth = showIcon ? (cWidth - heroTileS - 16) : cWidth;
+
+        if (pdfBrand.logoPosition === 'hero' && hasCustomLogo && !isSplitHero) {
+          const lx = isCenter ? (cLeft + cWidth / 2 - 40) : cLeft;
+          drawCustomLogo(pdfBrand.logoDataUrl, lx, y, logoMaxH, 110);
+          y += logoMaxH + 10;
+        }
+
+        if (showIcon) {
+          pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
+          pdf.roundedRect(cLeft, y, heroTileS, heroTileS, 8, 8, 'F');
+          drawDocMiniIcon(cLeft + 10, y + 9, 20, primaryRgb);
+        }
+
+        let curTitleY = y;
+        if (displayKicker) {
+          pdf.setFont(coverFont, 'bold');
+          pdf.setFontSize(8);
+          const kickerRgb = isBoldBanner ? [226, 232, 240] : primaryRgb;
+          pdf.setTextColor(kickerRgb[0], kickerRgb[1], kickerRgb[2]);
+          pdf.text(displayKicker.toUpperCase(), heroTextX, curTitleY + 9, isCenter ? { align: 'center' } : undefined);
+          curTitleY += 14;
+        }
+
+        pdf.setFont(coverFont, 'bold');
+        pdf.setFontSize(titleFontSize);
+        const titleRgb = isBoldBanner ? [255, 255, 255] : coverInk;
+        pdf.setTextColor(titleRgb[0], titleRgb[1], titleRgb[2]);
+        const splitTitle = pdf.splitTextToSize(displayCoverTitle, titleMaxWidth);
+        const titleSlice = splitTitle.slice(0, 2);
+        titleSlice.forEach((line, li) => {
+          pdf.text(line, heroTextX, curTitleY + Math.round(titleFontSize * 0.85) + (li * (titleFontSize + 3)), isCenter ? { align: 'center' } : undefined);
+        });
+        curTitleY += (titleSlice.length * (titleFontSize + 3)) + 4;
+
+        if (displayCoverSubtitle) {
+          pdf.setFont(coverFont, 'normal');
+          pdf.setFontSize(9.5);
+          const subRgb = isBoldBanner ? [226, 232, 240] : coverMuted;
+          pdf.setTextColor(subRgb[0], subRgb[1], subRgb[2]);
+          const subLines = pdf.splitTextToSize(displayCoverSubtitle, titleMaxWidth).slice(0, 2);
+          subLines.forEach((sl, si) => {
+            pdf.text(sl, heroTextX, curTitleY + 9 + (si * 12), isCenter ? { align: 'center' } : undefined);
+          });
+          curTitleY += subLines.length * 12 + 4;
+        }
+
+        if (pdfBrand.showStatusPills !== false) {
+          const metaRowY = curTitleY + 2;
+          let hmx = isCenter ? Math.max(cLeft, cLeft + cWidth / 2 - 110) : heroTextX;
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(7.2);
+          const idCol = isBoldBanner ? [226, 232, 240] : coverMuted;
+          pdf.setTextColor(idCol[0], idCol[1], idCol[2]);
+          const docIdTxt = `ID: ${doc.id || 'DOC'}`;
+          pdf.text(docIdTxt, hmx, metaRowY + 9);
+          hmx += pdf.getTextWidth(docIdTxt) + 9;
+          const stDrawn = drawPillBadge(hmx, metaRowY, `Status: ${docStatus}`, statusBg, statusFg, statusDot, 6.6);
+          hmx += stDrawn.width + 6;
+          const prDrawn = drawPillBadge(hmx, metaRowY, `Priority: ${docPriority}`, priorityBg, priorityFg, priorityDot, 6.6);
+          hmx += prDrawn.width + 9;
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(7.1);
+          pdf.setTextColor(idCol[0], idCol[1], idCol[2]);
+          if (effectiveCoverDate && hmx + 56 < cLeft + cWidth) {
+            pdf.text(`v${doc.version || '1.0'}  |  ${effectiveCoverDate}`, hmx, metaRowY + 9);
+          }
+          curTitleY = metaRowY + 18;
+        }
+
+        if (!isSplitHero && (displayPreparedFor || pdfBrand.preparedByOverride)) {
+          const prepBits = [];
+          if (displayPreparedFor) prepBits.push(`Prepared for: ${displayPreparedFor}`);
+          if (pdfBrand.preparedByOverride) prepBits.push(`Prepared by: ${pdfBrand.preparedByOverride}`);
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(7.6);
+          const pCol = isBoldBanner ? [226, 232, 240] : coverMuted;
+          pdf.setTextColor(pCol[0], pCol[1], pCol[2]);
+          pdf.text(prepBits.join('   |   '), heroTextX, curTitleY + 6, isCenter ? { align: 'center' } : undefined);
+          curTitleY += 14;
+        }
+
+        y = isBoldBanner ? (bannerBottomY + 16) : (Math.max(y + (showIcon ? heroTileS : 0), curTitleY) + 14);
+
+        // SECTION 0: EXECUTIVE COVER PAGE & SPECIFICATION BRIEFING
+        addBookmark('Executive Briefing & Overview');
+
+        // 1. Executive Summary & Objective Banner (toggleable)
+        if (pdfBrand.showSummaryCard !== false) {
+          const summaryText = doc.executiveSummary || 'Enterprise specification establishing automated data quality verification criteria, SLAs, and governance controls.';
+          const splitSummary = pdf.splitTextToSize(summaryText, cWidth - 48);
+          const summaryLineCount = Math.min(splitSummary.length, 3);
+          const summaryCardH = 42 + (summaryLineCount * 11.5) + (doc.businessObjective ? 14 : 0);
+
+          pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
+          pdf.roundedRect(cLeft, y, cWidth, summaryCardH, 8, 8, 'F');
+          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.roundedRect(cLeft + 10, y + 12, 3, summaryCardH - 24, 1.5, 1.5, 'F');
+
+          pdf.setFont(coverFont, 'bold');
+          pdf.setFontSize(7.5);
+          pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.text('Executive Briefing & Business Context', cLeft + 20, y + 16);
+
+          pdf.setFont(coverFont, 'normal');
+          pdf.setFontSize(8.3);
+          const sumInk = isDarkCover ? [226, 232, 240] : bodySlate;
+          pdf.setTextColor(sumInk[0], sumInk[1], sumInk[2]);
+          for (let sIdx = 0; sIdx < summaryLineCount; sIdx++) {
+            pdf.text(splitSummary[sIdx] || '', cLeft + 20, y + 29 + (sIdx * 11.5));
+          }
+
+          let curSummaryY = y + 29 + (summaryLineCount * 11.5);
+          if (doc.businessObjective) {
+            pdf.setFont(coverFont, 'bold');
+            pdf.setFontSize(7.5);
+            pdf.setTextColor(coverInk[0], coverInk[1], coverInk[2]);
+            pdf.text('Strategic Goal: ', cLeft + 20, curSummaryY + 4);
+            pdf.setFont(coverFont, 'normal');
+            pdf.setTextColor(sumInk[0], sumInk[1], sumInk[2]);
+            const objSnippet = pdf.splitTextToSize(doc.businessObjective, cWidth - 102)[0] || '';
+            pdf.text(objSnippet, cLeft + 78, curSummaryY + 4);
+          }
+
+          y += summaryCardH + 14;
+        }
+
+        // 2. Executive KPI Dashboard Strip (toggleable)
+        if (pdfBrand.showKpiStrip !== false) {
+          const cardGap = 9;
+          const numCards = 4;
+          const cardW = (cWidth - ((numCards - 1) * cardGap)) / numCards;
+          const cardH = 48;
+
+          const kpiCards = [
+            { title: 'Document Status', val: docStatus, sub: `${docPriority} Priority`, tileBg: [220, 252, 231], accent: [16, 185, 129] },
+            { title: 'Data Sources', val: `${srcEntries.length} Table${srcEntries.length === 1 ? '' : 's'}`, sub: doc.businessDomain || 'Target Lineage', tileBg: [238, 240, 254], accent: primaryRgb },
+            { title: 'SQL Workbench', val: `${queries.length} ${queries.length === 1 ? 'Query' : 'Queries'}`, sub: doc.sqlDialect || 'SQL', tileBg: [224, 242, 254], accent: [14, 165, 233] },
+            { title: 'Evidence & Sign-Off', val: `${screenshotCount} Captures`, sub: `${approvalCount} Approval${approvalCount === 1 ? '' : 's'}`, tileBg: [254, 243, 199], accent: [217, 119, 6] }
+          ];
+
+          kpiCards.forEach((c, idx) => {
+            const cx = cLeft + (idx * (cardW + cardGap));
+            pdf.setFillColor(isDarkCover ? 30 : 255, isDarkCover ? 41 : 255, isDarkCover ? 59 : 255);
+            pdf.setDrawColor(coverBorderColor[0], coverBorderColor[1], coverBorderColor[2]);
+            pdf.setLineWidth(0.75);
+            pdf.roundedRect(cx, y, cardW, cardH, 8, 8, 'FD');
+
+            pdf.setFillColor(c.tileBg[0], c.tileBg[1], c.tileBg[2]);
+            pdf.roundedRect(cx + 7, y + 11, 20, 20, 5, 5, 'F');
+            pdf.setFillColor(c.accent[0], c.accent[1], c.accent[2]);
+            pdf.circle(cx + 17, y + 21, 4.2, 'F');
+
+            const tx = cx + 32;
+            pdf.setFont('helvetica', 'normal');
+            pdf.setFontSize(6.2);
+            pdf.setTextColor(coverMuted[0], coverMuted[1], coverMuted[2]);
+            pdf.text(pdf.splitTextToSize(c.title, cardW - 36)[0] || c.title, tx, y + 15);
+
+            pdf.setFont(coverFont, 'bold');
+            pdf.setFontSize(Math.min(10.5, cardW < 95 ? 8.8 : 10.5));
+            pdf.setTextColor(coverInk[0], coverInk[1], coverInk[2]);
+            pdf.text(pdf.splitTextToSize(c.val, cardW - 36)[0] || '', tx, y + 28.5);
+
+            pdf.setFont('helvetica', 'normal');
+            pdf.setFontSize(5.8);
+            pdf.setTextColor(coverMuted[0], coverMuted[1], coverMuted[2]);
+            pdf.text(pdf.splitTextToSize(c.sub, cardW - 36)[0] || '', tx, y + 39);
+          });
+
+          y += cardH + 16;
+        }
+
+        // 3. Specification Governance & Lineage Control Matrix (toggleable)
+        if (pdfBrand.showMetadataMatrix !== false) {
+          const srcPaths = srcEntries
+            .map(e => [e.catalog, e.schema, e.table].map(v => String(v || '').trim()).filter(Boolean).join('.'))
+            .filter(Boolean);
+          const coverLineage = srcPaths.length === 1
+            ? srcPaths[0]
+            : (srcPaths.length > 1 ? `${srcPaths.length} tables (${srcPaths[0]}, ...)` : 'N/A');
+          const metadataMatrix = [
+            ['Specification ID', `${doc.id} (v${doc.version || '1.0'})`, 'Target Business Domain', doc.businessDomain || 'Core Enterprise'],
+            ['Validation Type', doc.validationType || 'Model Validation', 'Execution Frequency / SLA', doc.executionFrequency || 'Daily at 02:00 UTC'],
+            ['Responsible Squad', doc.team || 'General Governance', 'Primary Data Owner', src.dataOwner || displayPreparedBy],
+            ['Target Lineage', coverLineage, 'Assigned Reviewer', doc.reviewer || 'Lead Data Engineer'],
+            ['Authors / Assignees', (doc.usernames && doc.usernames.length > 0) ? doc.usernames.join(', ') : displayPreparedBy, 'Last Certified Date', effectiveCoverDate || new Date(doc.updatedAt || doc.createdAt || Date.now()).toLocaleDateString()]
+          ];
+
+          pdf.autoTable({
+            startY: y,
+            head: [['Governance Control', 'Value', 'Enterprise Field', 'Authority']],
+            body: metadataMatrix,
+            theme: 'plain',
+            tableLineColor: coverBorderColor,
+            tableLineWidth: 0.6,
+            headStyles: { fillColor: lavenderBg, textColor: coverInk, fontSize: 7.2, fontStyle: 'bold', cellPadding: 4.5, lineWidth: { bottom: 0.6 }, lineColor: coverBorderColor },
+            styles: { fontSize: 7.1, cellPadding: 4, fillColor: isDarkCover ? [15, 23, 42] : [255, 255, 255], textColor: isDarkCover ? [226, 232, 240] : bodySlate, lineColor: coverBorderColor, lineWidth: { bottom: 0.5 } },
+            alternateRowStyles: { fillColor: coverCardBg },
+            columnStyles: {
+              0: { cellWidth: isSplitHero ? 82 : 120, fontStyle: 'bold', textColor: coverInk },
+              1: { cellWidth: isSplitHero ? 98 : 135 },
+              2: { cellWidth: isSplitHero ? 82 : 120, fontStyle: 'bold', textColor: coverInk }
+            },
+            margin: { left: cLeft, right: margin }
+          });
+
+          y = pdf.lastAutoTable.finalY + 14;
+        }
+
+        // 4. Specification Section Architecture / TOC Card (toggleable)
+        if (pdfBrand.showTocCard !== false) {
+          const tocCardH = 68;
+          pdf.setFillColor(coverCardBg[0], coverCardBg[1], coverCardBg[2]);
+          pdf.setDrawColor(coverBorderColor[0], coverBorderColor[1], coverBorderColor[2]);
+          pdf.setLineWidth(0.75);
+          pdf.roundedRect(cLeft, y, cWidth, tocCardH, 8, 8, 'FD');
+
+          pdf.setFillColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.roundedRect(cLeft + 10, y + 10, 3, tocCardH - 20, 1.5, 1.5, 'F');
+
+          pdf.setFont(coverFont, 'bold');
+          pdf.setFontSize(7.5);
+          pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
+          pdf.text('Specification Directory & Section Architecture', cLeft + 20, y + 14);
+
+          const tocLeftCol = [
+            '1. Target Table Paths & Data Source Specification',
+            `2. ${section3Name}`
+          ];
+          const tocRightCol = [
+            '3. Governance, Revision History & Sign-Off Approvals'
+          ];
+          if (this.htmlToPlainText(doc.notes)) {
+            tocRightCol.push('4. Notes & Technical Annotations');
+          }
+
+          pdf.setFont(coverFont, 'normal');
+          pdf.setFontSize(7);
+          pdf.setTextColor(coverInk[0], coverInk[1], coverInk[2]);
+
+          const halfW = (cWidth - 32) / 2;
+          tocLeftCol.forEach((item, tIdx) => {
+            const line = pdf.splitTextToSize(item, halfW - 10)[0] || item;
+            pdf.text(line, cLeft + 20, y + 29 + (tIdx * 13));
+          });
+          tocRightCol.forEach((item, tIdx) => {
+            const line = pdf.splitTextToSize(item, halfW - 10)[0] || item;
+            pdf.text(line, cLeft + 20 + halfW + 6, y + 29 + (tIdx * 13));
+          });
+          y += tocCardH;
+        }
+
+        // Advance to technical sections
+        if (coverLayout === 'compact' || pdfBrand.pageBreakAfterCover === false) {
+          y += 22;
+        } else {
+          pdf.addPage();
+          y = margin + 25;
+        }
       }
 
       // Dynamic Aspect Ratio Screenshot Embedder Helper
@@ -1360,8 +1688,12 @@
         // (Clean presentation across all pages)
 
         // Optional diagonal watermark from Custom PDF Branding Studio
-        if (pdfBrand.watermark && typeof this.drawPdfWatermark === 'function') {
-          this.drawPdfWatermark(pdf, pdfBrand.watermark, pageWidth, pageHeight);
+        if (effectiveWm && (!pdfBrand.watermarkOnCoverOnly || i === 1) && typeof this.drawPdfWatermark === 'function') {
+          this.drawPdfWatermark(pdf, effectiveWm, pageWidth, pageHeight, {
+            angle: pdfBrand.watermarkAngle,
+            size: pdfBrand.watermarkSize,
+            darkSurface: i === 1 && isDarkCover && coverEnabled
+          });
         }
 
         // Running Header on Pages 2+
@@ -1385,7 +1717,7 @@
           const headerLeft = `Doc ID: ${doc.id}  •  ${doc.title || `${profile.name || 'Technical'} Specification`} (v${doc.version || '1.0'})`;
           pdf.text(pdf.splitTextToSize(headerLeft, contentWidth - 170)[0] || '', headerLeftX, 21.5);
 
-          const headerRight = `CONFIDENTIAL  •  ${docStatus.toUpperCase()}`;
+          const headerRight = `${(pdfBrand.classificationBadge || 'CONFIDENTIAL').toUpperCase()}  •  ${docStatus.toUpperCase()}`;
           pdf.setFont('helvetica', 'bold');
           pdf.setFontSize(7);
           pdf.setTextColor(primaryRgb[0], primaryRgb[1], primaryRgb[2]);
@@ -1396,29 +1728,37 @@
           pdf.line(margin, 26, pageWidth - margin, 26);
         }
 
-        // Subtle bottom-left lavender accent wave
-        pdf.setFillColor(lavenderBg[0], lavenderBg[1], lavenderBg[2]);
-        pdf.ellipse(26, pageHeight + 8, 92, 34, 'F');
+        // Cover footer suppression check
+        const skipFooter = (i === 1 && coverEnabled && pdfBrand.showCoverFooter === false);
+        if (!skipFooter) {
+          const isDarkPg = (i === 1 && isDarkCover && coverEnabled);
+          if (!isDarkPg && !(i === 1 && (isSplitHero || coverLayout === 'centered-minimal'))) {
+            // Subtle bottom-left lavender accent wave
+            pdf.setFillColor(238, 240, 254);
+            pdf.ellipse(26, pageHeight + 8, 92, 34, 'F');
+          }
 
-        // Running Footer across all pages
-        pdf.setDrawColor(borderSlate[0], borderSlate[1], borderSlate[2]);
-        pdf.setLineWidth(0.5);
-        pdf.line(margin, pageHeight - 26, pageWidth - margin, pageHeight - 26);
+          const ftLeft = (i === 1 && isSplitHero) ? cLeft : margin;
+          pdf.setDrawColor(isDarkPg ? 51 : borderSlate[0], isDarkPg ? 65 : borderSlate[1], isDarkPg ? 85 : borderSlate[2]);
+          pdf.setLineWidth(0.5);
+          pdf.line(ftLeft, pageHeight - 26, pageWidth - margin, pageHeight - 26);
 
-        drawInfoMiniIcon(margin + 5, pageHeight - 14.5, 4.2, mutedSlate);
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(6.8);
-        pdf.setTextColor(mutedSlate[0], mutedSlate[1], mutedSlate[2]);
+          const ftCol = isDarkPg ? [148, 163, 184] : mutedSlate;
+          drawInfoMiniIcon(ftLeft + 5, pageHeight - 14.5, 4.2, ftCol);
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(6.8);
+          pdf.setTextColor(ftCol[0], ftCol[1], ftCol[2]);
 
-        const footerNote = pdfBrand.footerText || branding.footerText || (profile.branding && profile.branding.footerText) || `${profile.name || 'Data'} Documenter  •  Enterprise Specification  •  Internal Confidential`;
-        pdf.text(footerNote, margin + 13, pageHeight - 12.2);
+          const footerNote = pdfBrand.footerText || branding.footerText || (profile.branding && profile.branding.footerText) || `${profile.name || 'Data'} Documenter  •  Enterprise Specification  •  Internal Confidential`;
+          pdf.text(footerNote, ftLeft + 13, pageHeight - 12.2);
 
-        if (branding.showPageNumbers !== false) {
-          const pageStr = `Page ${i} of ${totalPages}`;
-          pdf.setFont('helvetica', 'bold');
-          pdf.setFontSize(7);
-          pdf.setTextColor(darkSlate[0], darkSlate[1], darkSlate[2]);
-          pdf.text(pageStr, pageWidth - margin - pdf.getTextWidth(pageStr), pageHeight - 12.2);
+          if (branding.showPageNumbers !== false && pdfBrand.showPageNumbers !== false) {
+            const pageStr = `Page ${i} of ${totalPages}`;
+            pdf.setFont('helvetica', 'bold');
+            pdf.setFontSize(7);
+            pdf.setTextColor(isDarkPg ? 241 : darkSlate[0], isDarkPg ? 245 : darkSlate[1], isDarkPg ? 249 : darkSlate[2]);
+            pdf.text(pageStr, pageWidth - margin - pdf.getTextWidth(pageStr), pageHeight - 12.2);
+          }
         }
       }
 
