@@ -9364,58 +9364,144 @@ WHERE order_id IS NULL
     // 11. VIEW: SQL LIBRARY
     // ====================================================================
 
+    getSqlDialectColor(dialect) {
+      const d = String(dialect || '').toLowerCase();
+      if (d.includes('trino') || d.includes('presto')) return '#5B5CE6';
+      if (d.includes('snowflake')) return '#0EA5E9';
+      if (d.includes('bigquery')) return '#2563EB';
+      if (d.includes('databricks') || d.includes('spark')) return '#EA580C';
+      if (d.includes('postgres')) return '#3B82F6';
+      if (d.includes('mysql') || d.includes('maria')) return '#0D9488';
+      if (d.includes('sql server') || d.includes('mssql') || d.includes('tsql')) return '#7C3AED';
+      return '#64748B';
+    },
+
+    _getFilteredSqlAssertions() {
+      const st = this._sqlLibState || { search: '', dialect: '', sort: 'newest', layout: 'grid', expandedIds: {} };
+      const q = String(st.search || '').toLowerCase().trim();
+      const dialect = String(st.dialect || '');
+      const list = (this.sqlAssertions || []).filter(a => {
+        const matchesDialect = !dialect || (a.dialect || 'Trino') === dialect;
+        if (!matchesDialect) return false;
+        if (!q) return true;
+        return (
+          (a.title && a.title.toLowerCase().includes(q)) ||
+          (a.documentTitle && a.documentTitle.toLowerCase().includes(q)) ||
+          (a.dialect && a.dialect.toLowerCase().includes(q)) ||
+          (a.documentId && a.documentId.toLowerCase().includes(q)) ||
+          (a.sql && a.sql.toLowerCase().includes(q)) ||
+          (a.notes && a.notes.toLowerCase().includes(q)) ||
+          (a.expectedResult && a.expectedResult.toLowerCase().includes(q))
+        );
+      });
+
+      const lineCount = (a) => String(a.sql || '').split('\n').length;
+      list.sort((a, b) => {
+        const pinDiff = (b.pinned ? 1 : 0) - (a.pinned ? 1 : 0);
+        if (pinDiff !== 0) return pinDiff;
+        if (st.sort === 'title') return String(a.title || '').localeCompare(String(b.title || ''));
+        if (st.sort === 'dialect') return String(a.dialect || '').localeCompare(String(b.dialect || '')) || String(a.title || '').localeCompare(String(b.title || ''));
+        if (st.sort === 'lines') return lineCount(b) - lineCount(a);
+        return new Date(b.updatedAt || b.createdAt || 0).getTime() - new Date(a.updatedAt || a.createdAt || 0).getTime();
+      });
+      return list;
+    },
+
     renderSqlLibrary(container) {
+      container = container || document.getElementById('main-content-view');
+      if (!container) return;
+
       const assertions = this.sqlAssertions || [];
-      const dialects = Array.from(new Set(assertions.map(a => a.dialect).filter(Boolean)));
+      this._sqlLibState = this._sqlLibState || { search: '', dialect: '', sort: 'newest', layout: 'grid', expandedIds: {} };
+      const st = this._sqlLibState;
+
+      // Dialect counts
+      const dialectCounts = {};
+      const allTableSet = new Set();
+      assertions.forEach(a => {
+        const d = a.dialect || 'Trino';
+        dialectCounts[d] = (dialectCounts[d] || 0) + 1;
+        if (typeof this.extractTablesAndColumnsFromSql === 'function' && a.sql) {
+          const ext = this.extractTablesAndColumnsFromSql(a.sql);
+          if (Array.isArray(ext?.tables)) ext.tables.forEach(t => allTableSet.add(t.toLowerCase()));
+        }
+      });
+      const dialectList = Object.entries(dialectCounts).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
+      const filtered = this._getFilteredSqlAssertions();
 
       container.innerHTML = `
-        <div class="card">
-          <div class="card-header" style="justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-            <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
-              <span class="card-title">SQL Assertion Library</span>
-              <span class="badge badge-info" id="badge-lib-total-count">${assertions.length} ${assertions.length === 1 ? 'Query' : 'Queries'}</span>
-              <span style="font-size: 12px; color: var(--text-muted);">Stored queries with Document Titles</span>
+        <div class="sql-lib-page">
+          <!-- Modern Header -->
+          <div class="sql-lib-header">
+            <div>
+              <h2 class="sql-lib-title">SQL Library</h2>
+              <div class="sql-lib-stats">
+                <span class="badge badge-info" id="badge-lib-total-count">${assertions.length} ${assertions.length === 1 ? 'Query' : 'Queries'}</span>
+                <span class="badge badge-neutral">${dialectList.length} ${dialectList.length === 1 ? 'Dialect' : 'Dialects'}</span>
+                ${allTableSet.size > 0 ? `<span class="badge badge-neutral">${allTableSet.size} ${allTableSet.size === 1 ? 'Table' : 'Tables'} Referenced</span>` : ''}
+                <span class="sql-lib-subtitle">Reusable queries with syntax highlighting, table extraction &amp; linting</span>
+              </div>
             </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+            <div class="sql-lib-header-actions">
               <input type="file" id="input-import-sql-assertions" accept=".json" style="display: none;">
-              <button class="btn btn-outline btn-sm" id="btn-import-sql-assertions" title="Import queries from a JSON file">📥 Import JSON</button>
-              ${assertions.length > 0 ? `<button class="btn btn-outline btn-sm" id="btn-export-sql-assertions" title="Export queries to sql_assertions.json">💾 Export JSON</button>` : ''}
-              ${assertions.length > 0 ? `<button class="btn btn-outline btn-sm" id="btn-clear-all-sql-assertions" style="color: #ef4444;" title="Clear all stored assertion queries">🗑️ Clear All</button>` : ''}
-              <button class="btn btn-primary btn-sm" id="btn-add-sql-assertion-top">➕ Add Query</button>
+              <button type="button" class="btn btn-outline btn-sm" id="btn-import-sql-assertions" title="Import queries from a JSON file">📥 Import JSON</button>
+              ${assertions.length > 0 ? `<button type="button" class="btn btn-outline btn-sm" id="btn-export-sql-assertions" title="Export queries to sql_assertions.json">💾 Export JSON</button>` : ''}
+              ${assertions.length > 0 ? `<button type="button" class="btn btn-outline btn-sm" id="btn-clear-all-sql-assertions" style="color: #dc2626; border-color: rgba(220,38,38,0.35);" title="Clear all stored queries">🗑️ Clear All</button>` : ''}
+              <button type="button" class="btn btn-primary btn-sm" id="btn-add-sql-assertion-top">➕ Add Query</button>
             </div>
           </div>
-          
+
           ${assertions.length === 0 ? `
-            <div class="card-body" style="text-align: center; padding: 60px 20px;">
-              <div style="font-size: 48px; margin-bottom: 12px;">💾</div>
-              <h3 style="font-size: 18px; margin-bottom: 8px; color: var(--text-color);">No SQL Assertions Stored Yet</h3>
-              <p style="font-size: 13px; color: var(--text-muted); max-width: 540px; margin: 0 auto 20px auto; line-height: 1.6;">
-                The SQL Assertion Library is empty by default. When you add queries in any <strong>Document Template</strong>, each query is automatically stored here with its <strong>Document Title</strong>.
-              </p>
-              <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
-                <button class="btn btn-outline btn-sm" id="btn-empty-import-assertions">📥 Import sql_assertions.json</button>
-                <button class="btn btn-primary btn-sm" id="btn-empty-add-assertion">➕ Add Assertion Query Manually</button>
+            <div class="card sql-lib-empty-card">
+              <div class="card-body">
+                <div class="sql-lib-empty-icon">💾</div>
+                <h3>No SQL Queries Stored Yet</h3>
+                <p>Save reusable SQL queries across Trino, Snowflake, BigQuery, Databricks, PostgreSQL, MySQL, and SQL Server. Every query automatically detects referenced tables and supports syntax highlighting, pinning, duplication, and dialect linting.</p>
+                <div style="display: flex; justify-content: center; gap: 10px; flex-wrap: wrap;">
+                  <button type="button" class="btn btn-outline btn-sm" id="btn-empty-import-assertions">📥 Import sql_assertions.json</button>
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-empty-add-assertion">➕ Add First Query</button>
+                </div>
               </div>
             </div>
           ` : `
-            <div class="card-body" style="padding-bottom: 8px;">
-              <!-- Filter & Search Bar -->
-              <div style="display: flex; gap: 10px; margin-bottom: 16px; flex-wrap: wrap;">
-                <div style="flex: 1; min-width: 240px;">
-                  <input type="text" id="txt-search-sql-lib" class="form-control form-control-sm" placeholder="🔍 Search queries by Document Title, dialect, or SQL code...">
-                </div>
-                <div style="width: 180px;">
-                  <select id="sel-filter-dialect-sql-lib" class="form-control form-control-sm">
-                    <option value="">All Dialects (${assertions.length})</option>
-                    ${dialects.map(d => `<option value="${this.escapeHtml(d)}">${this.escapeHtml(d)}</option>`).join('')}
+            <!-- Toolbar Card -->
+            <div class="card sql-lib-toolbar-card">
+              <div class="card-body sql-lib-toolbar">
+                <div class="sql-lib-search-row">
+                  <div class="sql-lib-search-wrap">
+                    <span class="sql-lib-search-ico" aria-hidden="true">🔍</span>
+                    <input type="text" id="txt-search-sql-lib" class="form-control form-control-sm" value="${this.escapeHtml(st.search)}" placeholder="Search by title, SQL code, table name, note, or dialect...">
+                    ${st.search ? `<button type="button" class="sql-lib-search-clear" id="btn-clear-sql-search" title="Clear search">&times;</button>` : ''}
+                  </div>
+                  <select id="sel-sort-sql-lib" class="form-control form-control-sm sql-lib-sort-select" title="Sort queries">
+                    <option value="newest" ${st.sort === 'newest' ? 'selected' : ''}>Newest Updated</option>
+                    <option value="title" ${st.sort === 'title' ? 'selected' : ''}>Title (A–Z)</option>
+                    <option value="dialect" ${st.sort === 'dialect' ? 'selected' : ''}>Dialect</option>
+                    <option value="lines" ${st.sort === 'lines' ? 'selected' : ''}>Most Lines</option>
                   </select>
+                  <div class="sql-layout-toggle" role="group" aria-label="Card Layout">
+                    <button type="button" class="sql-layout-btn ${st.layout !== 'wide' ? 'active' : ''}" data-layout="grid" title="2-column grid">▦ Grid</button>
+                    <button type="button" class="sql-layout-btn ${st.layout === 'wide' ? 'active' : ''}" data-layout="wide" title="Full-width cards">☰ Wide</button>
+                  </div>
+                </div>
+
+                <div class="sql-lib-filter-row">
+                  <div class="sql-dialect-pills">
+                    <button type="button" class="sql-dialect-pill ${!st.dialect ? 'active' : ''}" data-dialect="">All <span class="sql-pill-cnt">${assertions.length}</span></button>
+                    ${dialectList.map(([d, cnt]) => `
+                      <button type="button" class="sql-dialect-pill ${st.dialect === d ? 'active' : ''}" data-dialect="${this.escapeHtml(d)}" style="--pill-accent:${this.getSqlDialectColor(d)};">
+                        <span class="sql-pill-dot"></span>${this.escapeHtml(d)} <span class="sql-pill-cnt">${cnt}</span>
+                      </button>
+                    `).join('')}
+                  </div>
+                  <span class="sql-lib-showing" id="sql-lib-showing-count">Showing ${filtered.length} of ${assertions.length}</span>
                 </div>
               </div>
+            </div>
 
-              <!-- Queries Grid -->
-              <div class="grid-cols-2" id="grid-sql-assertion-cards">
-                ${this.renderSqlAssertionCardsHtml(assertions)}
-              </div>
+            <!-- Queries Grid -->
+            <div class="sql-lib-grid ${st.layout === 'wide' ? 'is-wide' : ''}" id="grid-sql-assertion-cards">
+              ${this.renderSqlAssertionCardsHtml(filtered)}
             </div>
           `}
         </div>
@@ -9426,124 +9512,342 @@ WHERE order_id IS NULL
 
     renderSqlAssertionCardsHtml(items) {
       if (!items || items.length === 0) {
-        return `<div style="grid-column: 1 / -1; text-align: center; color: var(--text-muted); padding: 30px;">No matching assertion queries found.</div>`;
+        return `
+          <div class="sql-lib-no-match">
+            <div style="font-size: 28px; margin-bottom: 6px;">🔎</div>
+            <div style="font-weight: 700; color: var(--text-color); margin-bottom: 4px;">No matching SQL queries</div>
+            <div style="font-size: 12.5px; color: var(--text-muted);">Try adjusting your search keywords or selecting a different dialect filter above.</div>
+          </div>
+        `;
       }
 
-      return items.map(item => `
-        <div class="card sql-lib-item-card" data-id="${item.id}" style="margin-bottom: 0; display: flex; flex-direction: column; justify-content: space-between;">
-          <div class="card-header" style="flex-wrap: wrap; gap: 8px; align-items: flex-start;">
-            <div style="flex: 1; min-width: 200px;">
-              <strong style="font-size: 14px; color: var(--primary-color); word-break: break-word;">${this.escapeHtml(item.title || item.documentTitle || 'Untitled Query')}</strong>
-              <div style="font-size: 11px; color: var(--text-muted); margin-top: 4px; display: flex; gap: 8px; flex-wrap: wrap; align-items: center;">
-                <span class="badge badge-info" style="font-size: 10px;">${this.escapeHtml(item.dialect || 'Trino')}</span>
-                ${item.documentId ? `<span>Doc: <code>${this.escapeHtml(item.documentId)}</code></span>` : ''}
-                ${item.updatedAt ? `<span>Updated: ${new Date(item.updatedAt).toLocaleDateString()}</span>` : ''}
+      const expandedMap = (this._sqlLibState && this._sqlLibState.expandedIds) || {};
+
+      return items.map(item => {
+        const dialect = item.dialect || 'Trino';
+        const dColor = this.getSqlDialectColor(dialect);
+        const sqlText = String(item.sql || '').replace(/\r\n/g, '\n');
+        const lines = sqlText ? sqlText.split('\n') : [''];
+        const lineCount = lines.length;
+        const isLong = lineCount > 7;
+        const isExpanded = Boolean(expandedMap[item.id]);
+        const gutterHtml = lines.map((_, i) => `<span>${i + 1}</span>`).join('');
+        const highlighted = typeof this.highlightSql === 'function' ? this.highlightSql(sqlText) : this.escapeHtml(sqlText);
+        const updatedLabel = item.updatedAt ? new Date(item.updatedAt).toLocaleDateString() : '';
+
+        let tables = [];
+        if (typeof this.extractTablesAndColumnsFromSql === 'function' && sqlText.trim()) {
+          const ext = this.extractTablesAndColumnsFromSql(sqlText);
+          if (Array.isArray(ext?.tables)) tables = ext.tables;
+        }
+        const shownTables = tables.slice(0, 4);
+        const extraTables = tables.length - shownTables.length;
+
+        return `
+          <article class="sql-lib-card ${item.pinned ? 'is-pinned' : ''}" data-id="${this.escapeHtml(item.id)}" style="--dialect-color: ${dColor};">
+            <div class="sql-lib-card-head">
+              <div class="sql-lib-card-head-left">
+                <h3 class="sql-lib-card-title" title="${this.escapeHtml(item.title || item.documentTitle || 'Untitled Query')}">
+                  ${this.escapeHtml(item.title || item.documentTitle || 'Untitled Query')}
+                </h3>
+                <div class="sql-lib-meta">
+                  <span class="sql-dialect-badge" style="--dialect-color:${dColor};">
+                    <span class="sql-pill-dot"></span>${this.escapeHtml(dialect)}
+                  </span>
+                  <span class="sql-meta-chip">${lineCount} ${lineCount === 1 ? 'line' : 'lines'}</span>
+                  ${item.documentId ? `<button type="button" class="sql-lib-doc-chip" data-doc-id="${this.escapeHtml(item.documentId)}" title="Open linked document">${this.escapeHtml(item.documentId)}</button>` : ''}
+                  ${updatedLabel ? `<span class="sql-meta-date">Updated ${this.escapeHtml(updatedLabel)}</span>` : ''}
+                </div>
+              </div>
+              <button type="button" class="sql-pin-btn btn-pin-sql-assertion ${item.pinned ? 'active' : ''}" data-id="${this.escapeHtml(item.id)}" title="${item.pinned ? 'Unpin query' : 'Pin query to top'}">${item.pinned ? '★' : '☆'}</button>
+            </div>
+
+            ${shownTables.length > 0 ? `
+              <div class="sql-lib-table-row">
+                <span class="sql-table-row-label">Tables</span>
+                ${shownTables.map(t => `<button type="button" class="sql-lib-table-chip" data-table="${this.escapeHtml(t)}" title="Run Table Impact Search for ${this.escapeHtml(t)}">${this.escapeHtml(t)}</button>`).join('')}
+                ${extraTables > 0 ? `<span class="sql-meta-chip">+${extraTables} more</span>` : ''}
+              </div>
+            ` : ''}
+
+            <div class="sql-lib-code-wrap ${isExpanded ? 'is-expanded' : ''} ${isLong && !isExpanded ? 'is-truncated' : ''}">
+              <div class="sql-lib-code-head">
+                <span class="sql-code-lang">${this.escapeHtml(dialect.toUpperCase())}</span>
+                <div class="sql-code-head-actions">
+                  ${isLong ? `<button type="button" class="sql-code-head-btn btn-expand-sql-assertion" data-id="${this.escapeHtml(item.id)}">${isExpanded ? 'Collapse' : `Expand (${lineCount} lines)`}</button>` : ''}
+                  <button type="button" class="sql-code-head-btn btn-copy-sql-inline" data-id="${this.escapeHtml(item.id)}">Copy</button>
+                </div>
+              </div>
+              <div class="sql-lib-code-body">
+                <div class="sql-lib-gutter" aria-hidden="true">${gutterHtml}</div>
+                <pre class="sql-lib-code-pre"><code>${highlighted}</code></pre>
               </div>
             </div>
-            <div style="display: flex; gap: 6px; align-items: center;">
-              <button class="btn btn-outline btn-sm btn-copy-sql-assertion" data-id="${item.id}" title="Copy SQL Query to Clipboard">📋 Copy</button>
-              <button class="btn btn-outline btn-sm btn-edit-sql-assertion" data-id="${item.id}" title="Edit this query">✏️</button>
-              <button class="btn btn-outline btn-sm btn-delete-sql-assertion" data-id="${item.id}" style="color: #ef4444;" title="Delete this query">&times;</button>
+
+            ${(item.notes || item.expectedResult) ? `
+              <div class="sql-lib-callouts">
+                ${item.notes ? `<div class="sql-lib-callout is-note"><strong>Note:</strong> ${this.escapeHtml(item.notes)}</div>` : ''}
+                ${item.expectedResult ? `<div class="sql-lib-callout is-expected"><strong>Expected:</strong> ${this.escapeHtml(item.expectedResult)}</div>` : ''}
+              </div>
+            ` : ''}
+
+            <div class="sql-lib-card-footer">
+              <div class="sql-lib-footer-left">
+                <button type="button" class="btn btn-primary btn-xs btn-copy-sql-assertion" data-id="${this.escapeHtml(item.id)}" title="Copy SQL to clipboard">📋 Copy SQL</button>
+                <button type="button" class="btn btn-outline btn-xs btn-view-sql-assertion" data-id="${this.escapeHtml(item.id)}" title="Open full query view & lint check">👁️ Full View</button>
+                <button type="button" class="btn btn-outline btn-xs btn-edit-sql-assertion" data-id="${this.escapeHtml(item.id)}" title="Edit query">✏️ Edit</button>
+                <button type="button" class="btn btn-outline btn-xs btn-dup-sql-assertion" data-id="${this.escapeHtml(item.id)}" title="Duplicate query">⧉ Duplicate</button>
+              </div>
+              <button type="button" class="btn btn-outline btn-xs btn-delete-sql-assertion sql-btn-danger" data-id="${this.escapeHtml(item.id)}" title="Delete query">🗑️</button>
             </div>
-          </div>
-          <div class="card-body" style="padding: 12px; flex: 1;">
-            <div class="sql-highlighted-box" style="max-height: 150px; overflow-y: auto; font-size: 12px;">${this.highlightSql(item.sql || '')}</div>
-            ${item.notes ? `<div style="font-size: 11px; color: var(--text-muted); margin-top: 8px;"><strong>Note:</strong> ${this.escapeHtml(item.notes)}</div>` : ''}
-            ${item.expectedResult ? `<div style="font-size: 11px; color: var(--status-passed); margin-top: 4px;"><strong>Expected:</strong> ${this.escapeHtml(item.expectedResult)}</div>` : ''}
-          </div>
-        </div>
-      `).join('');
+          </article>
+        `;
+      }).join('');
     },
 
-    bindSqlLibraryEvents(container) {
-      // Copy Query
-      container.querySelectorAll('.btn-copy-sql-assertion').forEach(btn => {
+    bindSqlLibraryCardActions(grid, container) {
+      if (!grid) return;
+
+      const copyWithFeedback = (btn, item, copiedText) => {
+        if (!item || !item.sql) return;
+        navigator.clipboard?.writeText(item.sql).then(() => {
+          const orig = btn.innerHTML;
+          btn.innerHTML = copiedText;
+          btn.classList.add('is-copied');
+          setTimeout(() => {
+            btn.innerHTML = orig;
+            btn.classList.remove('is-copied');
+          }, 1400);
+          this.showToast(`SQL query for "${item.title || 'Untitled'}" copied!`, 'success');
+        });
+      };
+
+      grid.querySelectorAll('.btn-copy-sql-assertion').forEach(btn => {
         btn.addEventListener('click', () => {
           const item = (this.sqlAssertions || []).find(a => a.id === btn.dataset.id);
-          if (item && item.sql) {
-            navigator.clipboard.writeText(item.sql).then(() => {
-              this.showToast(`SQL query for "${item.title}" copied!`, 'success');
-            });
-          }
+          copyWithFeedback(btn, item, '✓ Copied!');
         });
       });
 
-      // Edit Query
-      container.querySelectorAll('.btn-edit-sql-assertion').forEach(btn => {
+      grid.querySelectorAll('.btn-copy-sql-inline').forEach(btn => {
         btn.addEventListener('click', () => {
-          this.showEditSqlAssertionModal(btn.dataset.id);
+          const item = (this.sqlAssertions || []).find(a => a.id === btn.dataset.id);
+          copyWithFeedback(btn, item, 'Copied');
         });
       });
 
-      // Delete Query
-      container.querySelectorAll('.btn-delete-sql-assertion').forEach(btn => {
+      grid.querySelectorAll('.btn-pin-sql-assertion').forEach(btn => {
         btn.addEventListener('click', async () => {
           const item = (this.sqlAssertions || []).find(a => a.id === btn.dataset.id);
-          if (item && (await this.showConfirmModal(`Delete query "${item.title}" from library?`, 'Delete SQL Query', 'Delete', true))) {
+          if (!item) return;
+          item.pinned = !item.pinned;
+          await this.dbPut('sql_assertions', item);
+          const refreshed = this._getFilteredSqlAssertions();
+          grid.innerHTML = this.renderSqlAssertionCardsHtml(refreshed);
+          this.bindSqlLibraryCardActions(grid, container);
+          this.showToast(item.pinned ? 'Pinned query to top' : 'Unpinned query', 'info');
+        });
+      });
+
+      grid.querySelectorAll('.btn-expand-sql-assertion').forEach(btn => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.id;
+          this._sqlLibState = this._sqlLibState || { search: '', dialect: '', sort: 'newest', layout: 'grid', expandedIds: {} };
+          this._sqlLibState.expandedIds[id] = !this._sqlLibState.expandedIds[id];
+          const refreshed = this._getFilteredSqlAssertions();
+          grid.innerHTML = this.renderSqlAssertionCardsHtml(refreshed);
+          this.bindSqlLibraryCardActions(grid, container);
+        });
+      });
+
+      grid.querySelectorAll('.btn-view-sql-assertion').forEach(btn => {
+        btn.addEventListener('click', () => this.showViewSqlAssertionModal(btn.dataset.id));
+      });
+
+      grid.querySelectorAll('.btn-edit-sql-assertion').forEach(btn => {
+        btn.addEventListener('click', () => this.showEditSqlAssertionModal(btn.dataset.id));
+      });
+
+      grid.querySelectorAll('.btn-dup-sql-assertion').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const item = (this.sqlAssertions || []).find(a => a.id === btn.dataset.id);
+          if (!item) return;
+          const clone = Object.assign({}, item, {
+            id: 'SQL-' + Date.now() + '-' + Math.floor(Math.random() * 1000),
+            title: `${item.title || 'Untitled Query'} (Copy)`,
+            pinned: false,
+            updatedAt: new Date().toISOString()
+          });
+          await this.dbPut('sql_assertions', clone);
+          this.sqlAssertions.unshift(clone);
+          this.updateSidebarBadges();
+          this.renderSqlLibrary(container);
+          this.showToast(`Duplicated "${item.title || 'Query'}"`, 'success');
+        });
+      });
+
+      grid.querySelectorAll('.btn-delete-sql-assertion').forEach(btn => {
+        btn.addEventListener('click', async () => {
+          const item = (this.sqlAssertions || []).find(a => a.id === btn.dataset.id);
+          if (item && (await this.showConfirmModal(`Delete query "${item.title || 'Untitled'}" from library?`, 'Delete SQL Query', 'Delete', true))) {
             await this.deleteSqlAssertion(item.id);
           }
         });
       });
 
-      // Search & Dialect Filtering
-      const searchInput = container.querySelector('#txt-search-sql-lib');
-      const dialectSelect = container.querySelector('#sel-filter-dialect-sql-lib');
-      const grid = container.querySelector('#grid-sql-assertion-cards');
+      grid.querySelectorAll('.sql-lib-table-chip').forEach(chip => {
+        chip.addEventListener('click', () => {
+          const tbl = chip.dataset.table || '';
+          if (typeof this.openTableImpactModal === 'function') this.openTableImpactModal(tbl);
+          else if (typeof this.openDeepSearchModal === 'function') this.openDeepSearchModal(tbl);
+        });
+      });
 
-      if (searchInput && dialectSelect && grid) {
-        const filterCards = () => {
-          const query = (searchInput.value || '').toLowerCase().trim();
-          const dialect = dialectSelect.value;
-          const filtered = (this.sqlAssertions || []).filter(a => {
-            const matchesQuery = !query ||
-              (a.title && a.title.toLowerCase().includes(query)) ||
-              (a.documentTitle && a.documentTitle.toLowerCase().includes(query)) ||
-              (a.sql && a.sql.toLowerCase().includes(query)) ||
-              (a.notes && a.notes.toLowerCase().includes(query));
-            const matchesDialect = !dialect || a.dialect === dialect;
-            return matchesQuery && matchesDialect;
-          });
-          grid.innerHTML = this.renderSqlAssertionCardsHtml(filtered);
-          this.bindSqlLibraryEvents(container);
-        };
-
-        searchInput.addEventListener('input', filterCards);
-        dialectSelect.addEventListener('change', filterCards);
-      }
-
-      // Add Query Manual
-      const addBtns = [
-        container.querySelector('#btn-add-sql-assertion-top'),
-        container.querySelector('#btn-empty-add-assertion')
-      ].filter(Boolean);
-      addBtns.forEach(btn => btn.addEventListener('click', () => this.showAddSqlAssertionModal()));
-
-      // Export JSON
-      const exportBtn = container.querySelector('#btn-export-sql-assertions');
-      if (exportBtn) {
-        exportBtn.addEventListener('click', () => this.exportSqlAssertionsJson());
-      }
-
-      // Clear All
-      const clearBtn = container.querySelector('#btn-clear-all-sql-assertions');
-      if (clearBtn) {
-        clearBtn.addEventListener('click', async () => {
-          if (await this.showConfirmModal('Are you sure you want to delete all queries in the SQL Assertion Library?', 'Clear SQL Library', 'Delete All', true)) {
-            await this.clearAllSqlAssertions();
+      grid.querySelectorAll('.sql-lib-doc-chip').forEach(chip => {
+        chip.addEventListener('click', () => {
+          const docId = chip.dataset.docId;
+          const doc = (this.documents || []).find(d => d.id === docId);
+          if (doc) {
+            this.currentDoc = doc;
+            this.currentEditorTab = 'tab-sql';
+            this.navigateTo('editor', { activeTab: 'tab-sql' });
+          } else {
+            this.showToast(`Linked document "${docId}" not found in workspace`, 'warning');
           }
+        });
+      });
+    },
+
+    showViewSqlAssertionModal(id) {
+      const item = (this.sqlAssertions || []).find(a => a.id === id);
+      if (!item) return;
+      const dialect = item.dialect || 'Trino';
+      const dColor = this.getSqlDialectColor(dialect);
+      const sqlText = String(item.sql || '').replace(/\r\n/g, '\n');
+      const lines = sqlText.split('\n');
+      const gutterHtml = lines.map((_, i) => `<span>${i + 1}</span>`).join('');
+      const highlighted = typeof this.highlightSql === 'function' ? this.highlightSql(sqlText) : this.escapeHtml(sqlText);
+      const ext = typeof this.extractTablesAndColumnsFromSql === 'function' ? this.extractTablesAndColumnsFromSql(sqlText) : { tables: [] };
+      const lintIssues = typeof this.lintSqlQuery === 'function' ? this.lintSqlQuery(sqlText, dialect) : [];
+
+      const html = `
+        <div style="display:flex;flex-direction:column;gap:14px;">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="sql-dialect-badge" style="--dialect-color:${dColor};"><span class="sql-pill-dot"></span>${this.escapeHtml(dialect)}</span>
+            <span class="sql-meta-chip">${lines.length} ${lines.length === 1 ? 'line' : 'lines'}</span>
+            ${item.documentId ? `<span class="sql-meta-chip">Doc: ${this.escapeHtml(item.documentId)}</span>` : ''}
+            ${item.updatedAt ? `<span class="sql-meta-date">Updated ${new Date(item.updatedAt).toLocaleString()}</span>` : ''}
+          </div>
+          ${Array.isArray(ext.tables) && ext.tables.length > 0 ? `
+            <div class="sql-lib-table-row">
+              <span class="sql-table-row-label">Detected Tables</span>
+              ${ext.tables.map(t => `<span class="sql-lib-table-chip" style="cursor:default;">${this.escapeHtml(t)}</span>`).join('')}
+            </div>
+          ` : ''}
+          <div class="sql-lib-code-wrap is-expanded">
+            <div class="sql-lib-code-head">
+              <span class="sql-code-lang">${this.escapeHtml(dialect.toUpperCase())} • FULL QUERY</span>
+            </div>
+            <div class="sql-lib-code-body" style="max-height:360px;">
+              <div class="sql-lib-gutter" aria-hidden="true">${gutterHtml}</div>
+              <pre class="sql-lib-code-pre"><code>${highlighted}</code></pre>
+            </div>
+          </div>
+          ${item.notes ? `<div class="sql-lib-callout is-note"><strong>Note:</strong> ${this.escapeHtml(item.notes)}</div>` : ''}
+          ${item.expectedResult ? `<div class="sql-lib-callout is-expected"><strong>Expected Result:</strong> ${this.escapeHtml(item.expectedResult)}</div>` : ''}
+          ${typeof this.renderSqlLintResultsHtml === 'function' ? `
+            <div>
+              <div style="font-size:11.5px;font-weight:700;color:var(--text-muted);text-transform:uppercase;margin-bottom:6px;">Dialect Lint Check (${lintIssues.length})</div>
+              ${this.renderSqlLintResultsHtml(lintIssues)}
+            </div>
+          ` : ''}
+        </div>
+      `;
+
+      this.openModal(item.title || item.documentTitle || 'SQL Query View', html, [
+        { label: '📋 Copy SQL', class: 'btn-primary', action: () => {
+          navigator.clipboard?.writeText(sqlText).then(() => this.showToast('SQL copied to clipboard!', 'success'));
+        }},
+        { label: '✏️ Edit', class: 'btn-outline', action: () => { this.closeModal(); this.showEditSqlAssertionModal(item.id); } },
+        { label: 'Close', class: 'btn-outline', action: () => this.closeModal() }
+      ], { size: 'xl' });
+    },
+
+    bindSqlLibraryEvents(container) {
+      const grid = container.querySelector('#grid-sql-assertion-cards');
+      const showingEl = container.querySelector('#sql-lib-showing-count');
+      this._sqlLibState = this._sqlLibState || { search: '', dialect: '', sort: 'newest', layout: 'grid', expandedIds: {} };
+      const st = this._sqlLibState;
+
+      const refreshGrid = () => {
+        if (!grid) return;
+        const filtered = this._getFilteredSqlAssertions();
+        grid.classList.toggle('is-wide', st.layout === 'wide');
+        grid.innerHTML = this.renderSqlAssertionCardsHtml(filtered);
+        if (showingEl) showingEl.textContent = `Showing ${filtered.length} of ${(this.sqlAssertions || []).length}`;
+        this.bindSqlLibraryCardActions(grid, container);
+      };
+
+      // Initial card binding
+      this.bindSqlLibraryCardActions(grid, container);
+
+      // Search input (does NOT re-bind toolbar buttons!)
+      const searchInput = container.querySelector('#txt-search-sql-lib');
+      if (searchInput) {
+        searchInput.addEventListener('input', (e) => {
+          st.search = e.target.value;
+          refreshGrid();
         });
       }
 
-      // Import JSON
+      container.querySelector('#btn-clear-sql-search')?.addEventListener('click', () => {
+        st.search = '';
+        this.renderSqlLibrary(container);
+      });
+
+      // Dialect filter pills
+      container.querySelectorAll('.sql-dialect-pill').forEach(pill => {
+        pill.addEventListener('click', () => {
+          st.dialect = pill.dataset.dialect || '';
+          container.querySelectorAll('.sql-dialect-pill').forEach(p => p.classList.toggle('active', p === pill));
+          refreshGrid();
+        });
+      });
+
+      // Sort dropdown
+      container.querySelector('#sel-sort-sql-lib')?.addEventListener('change', (e) => {
+        st.sort = e.target.value || 'newest';
+        refreshGrid();
+      });
+
+      // Grid / Wide layout toggle
+      container.querySelectorAll('.sql-layout-btn').forEach(btn => {
+        btn.addEventListener('click', () => {
+          st.layout = btn.dataset.layout || 'grid';
+          container.querySelectorAll('.sql-layout-btn').forEach(b => b.classList.toggle('active', b === btn));
+          refreshGrid();
+        });
+      });
+
+      // Top & empty-state actions
+      [
+        container.querySelector('#btn-add-sql-assertion-top'),
+        container.querySelector('#btn-empty-add-assertion')
+      ].filter(Boolean).forEach(btn => btn.addEventListener('click', () => this.showAddSqlAssertionModal()));
+
+      container.querySelector('#btn-export-sql-assertions')?.addEventListener('click', () => this.exportSqlAssertionsJson());
+
+      container.querySelector('#btn-clear-all-sql-assertions')?.addEventListener('click', async () => {
+        if (await this.showConfirmModal('Are you sure you want to delete all queries in the SQL Library?', 'Clear SQL Library', 'Delete All', true)) {
+          await this.clearAllSqlAssertions();
+        }
+      });
+
       const importInput = container.querySelector('#input-import-sql-assertions');
-      const importBtns = [
+      [
         container.querySelector('#btn-import-sql-assertions'),
         container.querySelector('#btn-empty-import-assertions')
-      ].filter(Boolean);
-
-      importBtns.forEach(b => b.addEventListener('click', () => {
-        if (importInput) importInput.click();
-      }));
+      ].filter(Boolean).forEach(b => b.addEventListener('click', () => importInput?.click()));
 
       if (importInput) {
         importInput.addEventListener('change', (e) => {
@@ -12149,8 +12453,13 @@ WHERE order_id IS NULL
                 </div>
               </div>
 
-              <div style="margin-top: 24px; border-top: 1px solid var(--surface-border); padding-top: 16px;">
-                <button class="btn btn-danger btn-sm" id="btn-reset-defaults">Reset Configuration to Default config.js</button>
+              <div class="danger-zone-box">
+                <div class="danger-zone-title">Danger Zone</div>
+                <p class="danger-zone-desc">Reset only configuration preferences, or permanently erase the entire local workspace (all documents, breakdowns, projects, SQL queries, templates, PDF branding, audit logs &amp; settings).</p>
+                <div style="display: flex; gap: 10px; flex-wrap: wrap;">
+                  <button type="button" class="btn btn-outline btn-sm" id="btn-reset-defaults" style="color: #dc2626; border-color: rgba(220,38,38,0.4);">Reset Configuration to Default config.js</button>
+                  <button type="button" class="btn btn-danger btn-sm" id="btn-reset-entire-project">⚠️ Reset Entire Project</button>
+                </div>
               </div>
             </div>
           </div>
@@ -12313,6 +12622,178 @@ WHERE order_id IS NULL
           this.showToast('Settings reset to defaults', 'info');
         }
       });
+
+      document.getElementById('btn-reset-entire-project')?.addEventListener('click', () => {
+        this.openResetEntireProjectModal();
+      });
+    },
+
+    openResetEntireProjectModal() {
+      const randName = `dqd_reset_gate_${Date.now()}_${Math.floor(Math.random() * 10000)}`;
+      const modalHtml = `
+        <div class="bs-alert-warning" role="alert">
+          <div class="bs-alert-warning-head">
+            <span aria-hidden="true">⚠️</span>
+            <strong>Irreversible Action — Full Workspace Reset</strong>
+          </div>
+          <p style="margin: 6px 0 8px; font-size: 13px; line-height: 1.5;">
+            You are about to permanently delete <strong>all local project data</strong> stored in this browser. This cannot be undone — download a full backup first if you need to keep anything.
+          </p>
+          <ul class="bs-alert-warning-list">
+            <li>All Documents, Breakdowns &amp; Hybrid specs</li>
+            <li>All Projects, Tags &amp; Pinned items</li>
+            <li>All SQL Library queries &amp; Custom Templates</li>
+            <li>Custom PDF Branding, Cover Theme &amp; Settings</li>
+            <li>Autocomplete Vocabulary &amp; Local Audit Trail</li>
+          </ul>
+        </div>
+
+        <form id="form-reset-project-confirm" autocomplete="off" onsubmit="return false;" style="margin-top: 14px;">
+          <label class="form-label" for="input-reset-project-key" style="display: block; margin-bottom: 6px;">
+            Type the confirmation key <code class="reset-key-code">resetallnow</code> to unlock reset:
+          </label>
+          <input
+            type="text"
+            id="input-reset-project-key"
+            class="form-control reset-key-input"
+            name="${randName}"
+            placeholder="Type resetallnow"
+            autocomplete="off"
+            aria-autocomplete="none"
+            autocorrect="off"
+            autocapitalize="off"
+            spellcheck="false"
+            data-lpignore="true"
+            data-1p-ignore="true"
+            data-bwignore="true"
+            data-form-type="other"
+            readonly
+          >
+          <div id="reset-key-feedback" class="reset-key-feedback is-invalid">
+            Enter exact key "resetallnow" (case-sensitive) to confirm.
+          </div>
+        </form>
+      `;
+
+      this.openModal('⚠️ Warning: Reset Entire Project', modalHtml, [
+        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
+        {
+          id: 'btn-confirm-reset-entire-project',
+          label: '⚠️ Reset Entire Project',
+          class: 'btn-danger',
+          action: async () => {
+            const inp = document.getElementById('input-reset-project-key');
+            if (!inp || inp.value !== 'resetallnow') {
+              this.showToast('Please enter the exact confirmation key: resetallnow', 'warning');
+              return;
+            }
+            await this.executeFullProjectReset();
+          }
+        }
+      ]);
+
+      const input = document.getElementById('input-reset-project-key');
+      const feedback = document.getElementById('reset-key-feedback');
+      const confirmBtn = document.getElementById('btn-confirm-reset-entire-project');
+      if (confirmBtn) confirmBtn.disabled = true;
+
+      const unlockInput = () => {
+        if (input && input.hasAttribute('readonly')) input.readOnly = false;
+      };
+
+      const syncValidation = () => {
+        const val = input ? input.value : '';
+        const matched = val === 'resetallnow';
+        if (confirmBtn) confirmBtn.disabled = !matched;
+        if (input) {
+          input.classList.toggle('is-valid', matched);
+          input.classList.toggle('is-mismatch', val.length > 0 && !matched);
+        }
+        if (feedback) {
+          feedback.classList.toggle('is-valid', matched);
+          feedback.classList.toggle('is-invalid', !matched);
+          feedback.textContent = matched
+            ? '✓ Key verified — click "Reset Entire Project" to wipe all data.'
+            : 'Enter exact key "resetallnow" (case-sensitive) to confirm.';
+        }
+      };
+
+      if (input) {
+        input.addEventListener('pointerdown', unlockInput);
+        input.addEventListener('mousedown', unlockInput);
+        input.addEventListener('focus', unlockInput);
+        input.addEventListener('keydown', (e) => {
+          unlockInput();
+          if (e.key === 'Enter') {
+            e.preventDefault();
+            if (input.value === 'resetallnow') {
+              this.executeFullProjectReset();
+            }
+          }
+        });
+        input.addEventListener('input', syncValidation);
+      }
+      syncValidation();
+    },
+
+    async executeFullProjectReset() {
+      const stores = ['documents', 'rules', 'templates', 'executions', 'issues', 'audit', 'settings', 'sql_assertions', 'breakdowns', 'projects'];
+      for (const storeName of stores) {
+        try { await this.dbClear(storeName); } catch (_) {}
+      }
+
+      // Close active DB connection and delete database cleanly (with timeout fallback)
+      try {
+        if (this.db && typeof this.db.close === 'function') {
+          this.db.close();
+          this.db = null;
+        }
+      } catch (_) {}
+
+      if (window.indexedDB && typeof window.indexedDB.deleteDatabase === 'function') {
+        await new Promise((resolve) => {
+          let done = false;
+          const finish = () => { if (!done) { done = true; resolve(); } };
+          try {
+            const req = window.indexedDB.deleteDatabase('DQD_Database_v1');
+            req.onsuccess = finish;
+            req.onerror = finish;
+            req.onblocked = () => setTimeout(finish, 300);
+            setTimeout(finish, 800);
+          } catch (_) {
+            finish();
+          }
+        });
+      }
+
+      // Remove all DQD_* and dqd_* localStorage keys + sessionStorage
+      try {
+        const toRemove = [];
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (k && /^dqd_/i.test(k)) toRemove.push(k);
+        }
+        toRemove.forEach(k => localStorage.removeItem(k));
+      } catch (_) {}
+      try { sessionStorage.clear(); } catch (_) {}
+
+      // Reset in-memory state immediately
+      this.documents = [];
+      this.projects = [];
+      this.sqlAssertions = [];
+      this.templates = [];
+      this.breakdowns = [];
+      this.auditLogs = [];
+      this.rules = [];
+      this.executions = [];
+      this.issues = [];
+      this.currentDoc = null;
+      this.currentBreakdown = null;
+      document.documentElement.setAttribute('data-theme', 'light');
+
+      this.closeModal();
+      this.showToast('Entire project reset to clean defaults. Reloading...', 'success');
+      setTimeout(() => window.location.reload(), 180);
     },
 
     exportConfigToEnv() {
@@ -13740,29 +14221,24 @@ FEATURE_FILESYSTEM_SEARCH=${this.config.features?.filesystemSearch !== false}
       }, 3500);
     },
 
-    // Helper syntax highlighter for SQL display
+    // Helper syntax highlighter for SQL display (single-pass tokenizer — never mangles entities)
     highlightSql(sql) {
       if (!sql) return '';
-      const keywords = ['SELECT', 'FROM', 'WHERE', 'AND', 'OR', 'NOT', 'GROUP BY', 'HAVING', 'ORDER BY', 'LIMIT', 'JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'INNER JOIN', 'FULL JOIN', 'CROSS JOIN', 'ON', 'AS', 'WITH', 'UNION', 'ALL', 'INSERT', 'UPDATE', 'DELETE', 'CREATE', 'TABLE', 'VIEW', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'IN', 'IS', 'NULL', 'LIKE', 'RLIKE', 'TRUE', 'FALSE', 'INTERVAL', 'CURRENT_DATE', 'CURRENT_TIMESTAMP'];
-      
-      let escaped = this.escapeHtml(sql);
-
-      // comments
-      escaped = escaped.replace(/(--[^\n\r]*)/g, '<span class="sql-token-comment">$1</span>');
-
-      // strings
-      escaped = escaped.replace(/('(?:''|[^'])*')/g, '<span class="sql-token-string">$1</span>');
-
-      // numbers
-      escaped = escaped.replace(/\b(\d+(?:\.\d+)?)\b/g, '<span class="sql-token-number">$1</span>');
-
-      // keywords
-      keywords.forEach(kw => {
-        const reg = new RegExp(`\\b(${kw})\\b`, 'gi');
-        escaped = escaped.replace(reg, '<span class="sql-token-keyword">$1</span>');
-      });
-
-      return escaped;
+      const esc = (s) => this.escapeHtml(s);
+      const tokenRe = /(--[^\n\r]*|\/\*[\s\S]*?\*\/)|('(?:''|[^'])*')|\b(\d+(?:\.\d+)?)\b|\b(SELECT|DISTINCT|FROM|WHERE|AND|OR|NOT|GROUP\s+BY|HAVING|ORDER\s+BY|LIMIT|JOIN|LEFT\s+JOIN|RIGHT\s+JOIN|INNER\s+JOIN|FULL\s+OUTER\s+JOIN|FULL\s+JOIN|CROSS\s+JOIN|ON|AS|WITH|UNION\s+ALL|UNION|INTERSECT|EXCEPT|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|TABLE|VIEW|CASE|WHEN|THEN|ELSE|END|IN|EXISTS|BETWEEN|IS|NULL|LIKE|ILIKE|RLIKE|TRUE|FALSE|INTERVAL|COALESCE|NULLIF|CAST|TRY_CAST|DATE_TRUNC|DATE_DIFF|CURRENT_DATE|CURRENT_TIMESTAMP|COUNT|SUM|AVG|MIN|MAX|TRIM|LOWER|UPPER|ROUND|ABS)\b/gi;
+      let out = '';
+      let last = 0;
+      let m;
+      while ((m = tokenRe.exec(sql)) !== null) {
+        if (m.index > last) out += esc(sql.slice(last, m.index));
+        if (m[1]) out += `<span class="sql-token-comment">${esc(m[1])}</span>`;
+        else if (m[2]) out += `<span class="sql-token-string">${esc(m[2])}</span>`;
+        else if (m[3]) out += `<span class="sql-token-number">${esc(m[3])}</span>`;
+        else if (m[4]) out += `<span class="sql-token-keyword">${esc(m[4])}</span>`;
+        last = tokenRe.lastIndex;
+      }
+      if (last < sql.length) out += esc(sql.slice(last));
+      return out;
     },
 
     getStatusBadge(status) {
