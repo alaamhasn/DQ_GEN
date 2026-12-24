@@ -36,7 +36,6 @@
     activeChart: null,
     vocabulary: {},
     activeProfileKey: 'data_quality',
-    activeTplProfileFilter: 'all',
     activeDocValTypeFilter: '',
     activeDocTeamFilter: '',
     activeDocUserFilter: '',
@@ -1322,7 +1321,6 @@
         'users': ['User & Team Directory', 'Explore Documents by Assigned Team Members and Author Attribution'],
         'editor': [this.currentDoc && this.currentDoc.id ? 'Edit Document' : 'Create New Document', `Author ${profile.label} Specification, Mappings & Logic`],
         'breakdown-studio': ['Breakdown Generator', 'Universal Modular Breakdown Studio — Build, Edit, Import & Export PDF Breakdowns'],
-        'templates': ['Document Templates', `Standardized Templates for ${profile.label}`],
         'sql-library': ['SQL Library & Workbench', `${profile.name} Queries Across Supported Dialects`],
         'file-search': ['Local File & Filesystem Search', 'Search Saved Documents & Local System Folders'],
         'pdf-import': ['PDF Import & Auto Field Mapping', 'Extract Text & Heuristic Recognition into Fields'],
@@ -1385,16 +1383,18 @@
             this.renderEditor(container, { docMode: 'breakdown', createMode: mode, activeTab: 'tab-breakdown' });
           }
           break;
-        case 'templates':
-          this.renderTemplates(container);
-          break;
         case 'sql-library':
           this.renderSqlLibrary(container);
           break;
+        case 'templates':
         case 'rules':
         case 'executions':
         case 'issues':
           this.currentView = 'dashboard';
+          document.querySelectorAll('.nav-item').forEach(el => el.classList.remove('active'));
+          document.getElementById('nav-dashboard')?.classList.add('active');
+          document.getElementById('current-view-title').textContent = titleMap['dashboard'][0];
+          document.getElementById('current-view-subtitle').textContent = titleMap['dashboard'][1];
           this.renderDashboard(container);
           break;
         case 'file-search':
@@ -2199,10 +2199,10 @@
                 <div class="hub-hero-wand" aria-hidden="true">🪄</div>
                 <div>
                   <h2 class="hub-hero-title">Document Generator</h2>
-                  <p class="hub-hero-subtitle">Create professional ${this.escapeHtml(profileName)} specs &amp; breakdowns with ease — 100% offline.</p>
+                  <p class="hub-hero-subtitle">Your 100% offline workspace to author, organize, and export ${this.escapeHtml(profileName)} specifications, breakdowns, SQL, lineage, and branded PDFs.</p>
                 </div>
               </div>
-              <div class="hub-hero-tagline">Turn data into<br>insights ✨</div>
+              <div class="hub-hero-tagline">Document with clarity,<br>deliver with confidence ✨</div>
             </div>
 
             <!-- Tabs & View Mode Toggle -->
@@ -3464,7 +3464,8 @@
             this.navigateTo('editor', { template: tpl });
             this.showToast(`Loaded "${tpl.name}" into Editor`, 'info');
           } else {
-            this.navigateTo('templates');
+            this._hubActiveTab = 'templates';
+            this.navigateTo('dashboard');
           }
         } else if (type === 'preview_file') {
           const downloadUrl = (item.downloadAction && item.downloadAction.url) ? item.downloadAction.url : target;
@@ -9090,273 +9091,8 @@ ${q.query || '-- No SQL specified'}
     },
 
     // ====================================================================
-    // 9. VIEW: TEMPLATES
+    // 9. TEMPLATE APPLICATION HELPER
     // ====================================================================
-
-    renderTemplates(container) {
-      container = container || document.getElementById('main-content-view');
-      if (!container) return;
-
-      const activeFilter = this.activeTplProfileFilter || 'all';
-      const searchQuery = (this._tplSearchQuery || '').toLowerCase().trim();
-
-      const filteredTemplates = this.templates.filter(tpl => {
-        // 1. Team discipline filter
-        if (activeFilter !== 'all') {
-          const profileKey = tpl.teamProfile || 'data_quality';
-          if (profileKey !== activeFilter) return false;
-        }
-
-        // 2. Search option: template name, description, SQL dialect, query content
-        if (searchQuery) {
-          const name = (tpl.name || '').toLowerCase();
-          const desc = (tpl.description || '').toLowerCase();
-          const dialect = (tpl.sqlDialect || '').toLowerCase();
-          const category = (tpl.category || '').toLowerCase();
-
-          // Query content can be in tpl.sqlQuery, tpl.sqlQueries, or tpl.rules
-          let queryContent = (tpl.sqlQuery || '').toLowerCase();
-          if (Array.isArray(tpl.sqlQueries)) {
-            queryContent += ' ' + tpl.sqlQueries.map(q => q.query || '').join(' ').toLowerCase();
-          }
-          if (Array.isArray(tpl.rules)) {
-            queryContent += ' ' + tpl.rules.map(r => r.sql || '').join(' ').toLowerCase();
-          }
-
-          const matches = name.includes(searchQuery) ||
-                          desc.includes(searchQuery) ||
-                          dialect.includes(searchQuery) ||
-                          category.includes(searchQuery) ||
-                          queryContent.includes(searchQuery);
-          if (!matches) return false;
-        }
-
-        return true;
-      });
-
-      if (activeFilter === 'all') {
-        const activeProf = this.getActiveProfileKey();
-        filteredTemplates.sort((a, b) => {
-          const am = (a.teamProfile || 'data_quality') === activeProf ? 0 : 1;
-          const bm = (b.teamProfile || 'data_quality') === activeProf ? 0 : 1;
-          return am - bm;
-        });
-      }
-
-      container.innerHTML = `
-        <div class="card">
-          <div class="card-header" style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px;">
-            <div>
-              <span class="card-title">Standardized Technical Documentation Templates</span>
-              <div style="font-size: 11px; color: var(--text-muted); margin-top: 2px;">Technical documentation templates with Trino SQL validation queries and blueprints</div>
-            </div>
-            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
-              <button class="btn btn-outline btn-sm" id="btn-export-templates">Export Templates JSON</button>
-              <button class="btn btn-primary btn-sm" id="btn-new-custom-template">➕ Create New Template</button>
-            </div>
-          </div>
-          <div class="card-body">
-            <!-- Search Option Bar -->
-            <div style="display: flex; gap: 10px; margin-bottom: 16px; align-items: center; flex-wrap: wrap;">
-              <div style="position: relative; flex: 1; min-width: 280px;">
-                <span style="position: absolute; left: 12px; top: 50%; transform: translateY(-50%); font-size: 14px; opacity: 0.6; pointer-events: none;">🔍</span>
-                <input type="text" id="tpl-search-input" class="form-control" style="padding-left: 36px;" placeholder="Search by template name, description, SQL dialect (e.g. Trino), query content..." value="${this.escapeHtml(this._tplSearchQuery || '')}">
-              </div>
-              ${this._tplSearchQuery ? `<button class="btn btn-outline btn-sm" id="btn-clear-tpl-search">✕ Clear Search</button>` : ''}
-            </div>
-
-            <!-- Team Profile Filter Buttons -->
-            <div style="display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; border-bottom: 1px solid var(--surface-border); padding-bottom: 14px;">
-              <button class="btn btn-sm ${activeFilter === 'all' ? 'btn-primary' : 'btn-outline'} btn-tpl-filter" data-filter="all">All Disciplines (${this.templates.length})</button>
-              <button class="btn btn-sm ${activeFilter === 'data_quality' ? 'btn-primary' : 'btn-outline'} btn-tpl-filter" data-filter="data_quality">🛡️ Data Quality</button>
-              <button class="btn btn-sm ${activeFilter === 'data_analysis' ? 'btn-primary' : 'btn-outline'} btn-tpl-filter" data-filter="data_analysis">📈 Data Analysis</button>
-              <button class="btn btn-sm ${activeFilter === 'data_engineering' ? 'btn-primary' : 'btn-outline'} btn-tpl-filter" data-filter="data_engineering">⚙️ Data Engineering</button>
-              <button class="btn btn-sm ${activeFilter === 'data_modelling' ? 'btn-primary' : 'btn-outline'} btn-filter-tpl btn-tpl-filter" data-filter="data_modelling">📐 Data Modelling</button>
-            </div>
-
-            <div class="grid-cols-3" id="tpl-grid-container">
-              ${filteredTemplates.map(tpl => {
-                const profileKey = tpl.teamProfile || 'data_quality';
-                const profileObj = this.config.teamProfiles && this.config.teamProfiles[profileKey];
-                const badgeLabel = profileObj ? profileObj.name : (tpl.category || 'General');
-                let badgeClass = 'badge-info';
-                if (profileKey === 'data_quality') badgeClass = 'badge-info';
-                else if (profileKey === 'data_analysis') badgeClass = 'badge-warning';
-                else if (profileKey === 'data_engineering') badgeClass = 'badge-passed';
-                else if (profileKey === 'data_modelling') badgeClass = 'badge-status-draft';
-
-                const querySnippet = tpl.sqlQuery || (tpl.sqlQueries && tpl.sqlQueries[0]?.query) || (tpl.rules && tpl.rules[0]?.sql) || '';
-
-                return `
-                <div class="card" style="margin-bottom: 0; display: flex; flex-direction: column; justify-content: space-between; border: 1px solid var(--surface-border-strong);">
-                  <div class="card-body">
-                    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 8px;">
-                      <span class="badge ${badgeClass}">${badgeLabel}</span>
-                      <span class="badge badge-outline" style="font-family: monospace; font-size: 11px;">${this.escapeHtml(tpl.sqlDialect || 'Trino')}</span>
-                    </div>
-                    <h3 style="font-size: 15px; font-weight: 700; margin-bottom: 6px; color: var(--text-color);">${this.escapeHtml(tpl.name)}</h3>
-                    <p style="font-size: 12px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.4;">${this.escapeHtml(tpl.description || 'No description provided.')}</p>
-                    
-                    ${querySnippet ? `
-                      <div style="margin-top: 8px; margin-bottom: 8px;">
-                        <div style="font-size: 10px; font-weight: 700; text-transform: uppercase; color: var(--text-muted); margin-bottom: 4px;">Template SQL Query:</div>
-                        <pre style="background: #0f172a; color: #38bdf8; padding: 8px 10px; border-radius: var(--border-radius-sm); font-size: 11px; font-family: 'Consolas', monospace; max-height: 80px; overflow: hidden; margin: 0; white-space: pre-wrap; word-break: break-all; border: 1px solid rgba(255,255,255,0.08);">${this.escapeHtml(querySnippet.slice(0, 160))}${querySnippet.length > 160 ? '...' : ''}</pre>
-                      </div>
-                    ` : ''}
-
-                    <div style="font-size: 11px; color: var(--text-muted); margin-top: 8px;">
-                      <strong>Rules:</strong> ${(tpl.rules || []).length} validation assertion(s)
-                    </div>
-                  </div>
-                  <div class="card-footer" style="justify-content: space-between; gap: 6px; padding: 10px 14px;">
-                    <div style="display: flex; gap: 6px;">
-                      <button class="btn btn-outline btn-sm btn-tpl-preview" data-id="${tpl.id}" title="Preview Template Details">Preview</button>
-                      <button class="btn btn-outline btn-sm btn-tpl-delete" data-id="${tpl.id}" title="Delete Template" style="color: #ef4444; border-color: rgba(239, 68, 68, 0.4);">&times;</button>
-                    </div>
-                    <button class="btn btn-primary btn-sm btn-tpl-use" data-id="${tpl.id}">Use Template</button>
-                  </div>
-                </div>
-                `;
-              }).join('')}
-            </div>
-
-            ${filteredTemplates.length === 0 ? (
-              this.templates.length === 0 ? `
-                <div style="text-align: center; padding: 48px 24px; color: var(--text-muted); background: var(--surface-alt); border-radius: var(--border-radius-md); border: 2px dashed var(--surface-border-strong);">
-                  <span style="font-size: 44px; display: block; margin-bottom: 12px;">📋</span>
-                  <h3 style="font-size: 16px; font-weight: 700; color: var(--text-color); margin-bottom: 6px;">No Templates Found</h3>
-                  <p style="font-size: 13px; max-width: 460px; margin: 0 auto 18px auto;">Default templates have been removed. Click below to create your first standardized template with default Trino SQL validation queries.</p>
-                  <button class="btn btn-primary" id="btn-empty-create-template">➕ Create New Template</button>
-                </div>
-              ` : `
-                <div style="text-align: center; padding: 40px; color: var(--text-muted); background: var(--surface-alt); border-radius: var(--border-radius-md);">
-                  <span style="font-size: 32px;">🔍</span>
-                  <h4 style="font-weight: 600; color: var(--text-color); margin: 8px 0 4px 0;">No matching templates</h4>
-                  <p style="font-size: 12px;">No templates matched your search or discipline filter.</p>
-                  <button class="btn btn-outline btn-sm" id="btn-reset-tpl-search" style="margin-top: 10px;">Reset Filters</button>
-                </div>
-              `
-            ) : ''}
-          </div>
-        </div>
-      `;
-
-      // Search input live filtering
-      const searchInput = container.querySelector('#tpl-search-input');
-      if (searchInput) {
-        searchInput.addEventListener('input', (e) => {
-          this._tplSearchQuery = e.target.value;
-          this.renderTemplates(container);
-          const reInput = container.querySelector('#tpl-search-input');
-          if (reInput) {
-            reInput.focus();
-            reInput.setSelectionRange(reInput.value.length, reInput.value.length);
-          }
-        });
-      }
-
-      // Clear search button
-      const btnClearSearch = container.querySelector('#btn-clear-tpl-search');
-      if (btnClearSearch) {
-        btnClearSearch.addEventListener('click', () => {
-          this._tplSearchQuery = '';
-          this.renderTemplates(container);
-        });
-      }
-
-      // Reset filters button in empty search state
-      const btnResetSearch = container.querySelector('#btn-reset-tpl-search');
-      if (btnResetSearch) {
-        btnResetSearch.addEventListener('click', () => {
-          this._tplSearchQuery = '';
-          this.activeTplProfileFilter = 'all';
-          this.renderTemplates(container);
-        });
-      }
-
-      // Empty state create template button
-      const btnEmptyCreate = container.querySelector('#btn-empty-create-template');
-      if (btnEmptyCreate) {
-        btnEmptyCreate.addEventListener('click', () => {
-          this.showNewTemplateModal();
-        });
-      }
-
-      // Filter button clicks
-      container.querySelectorAll('.btn-tpl-filter').forEach(btn => {
-        btn.addEventListener('click', () => {
-          this.activeTplProfileFilter = btn.dataset.filter;
-          this.renderTemplates(container);
-        });
-      });
-
-      // Use template button
-      container.querySelectorAll('.btn-tpl-use').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const tpl = this.templates.find(t => t.id === btn.dataset.id);
-          if (tpl) {
-            this.currentDoc = null;
-            this.navigateTo('editor', { template: tpl });
-          }
-        });
-      });
-
-      // Preview template button
-      container.querySelectorAll('.btn-tpl-preview').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const tpl = this.templates.find(t => t.id === btn.dataset.id);
-          if (tpl) {
-            const queryToShow = tpl.sqlQuery || (tpl.sqlQueries && tpl.sqlQueries[0]?.query) || (tpl.rules && tpl.rules[0]?.sql) || '-- No SQL query defined for this template';
-            this.openModal(tpl.name, `
-              <div style="margin-bottom: 12px;">
-                <div style="display: flex; gap: 8px; align-items: center; margin-bottom: 8px;">
-                  <span class="badge badge-info">${this.escapeHtml(tpl.category || 'General')}</span>
-                  <span class="badge badge-outline" style="font-family: monospace;">Dialect: ${this.escapeHtml(tpl.sqlDialect || 'Trino')}</span>
-                </div>
-                <p><strong>Description:</strong> ${this.escapeHtml(tpl.description || 'N/A')}</p>
-                ${tpl.executiveSummary ? `<p><strong>Executive Summary:</strong> ${this.escapeHtml(tpl.executiveSummary)}</p>` : ''}
-                ${tpl.businessObjective ? `<p><strong>Business Objective:</strong> ${this.escapeHtml(tpl.businessObjective)}</p>` : ''}
-              </div>
-              <div style="margin-top: 14px;">
-                <strong>Template SQL Validation Query (${this.escapeHtml(tpl.sqlDialect || 'Trino')}):</strong>
-                <div class="sql-highlighted-box" style="margin-top: 6px; max-height: 250px; overflow: auto; background: #0f172a; padding: 12px; border-radius: 6px; font-family: 'Consolas', monospace; font-size: 12px; color: #38bdf8;">${this.highlightSql(queryToShow)}</div>
-              </div>
-            `, [
-              { label: 'Close', class: 'btn-outline', action: () => this.closeModal() },
-              { label: 'Use This Template', class: 'btn-primary', action: () => {
-                this.closeModal();
-                this.currentDoc = null;
-                this.navigateTo('editor', { template: tpl });
-              }}
-            ]);
-          }
-        });
-      });
-
-      // Delete template button
-      container.querySelectorAll('.btn-tpl-delete').forEach(btn => {
-        btn.addEventListener('click', async (e) => {
-          e.stopPropagation();
-          const tplId = btn.dataset.id;
-          const tpl = this.templates.find(t => t.id === tplId);
-          if (!tpl) return;
-          if (await this.showConfirmModal(`Are you sure you want to delete template "${tpl.name}"?`, 'Delete Template', 'Delete', true)) {
-            await this.dbDelete('templates', tplId);
-            this.templates = this.templates.filter(t => t.id !== tplId);
-            this.renderTemplates(container);
-            this.showToast(`Template "${tpl.name}" deleted`, 'info');
-          }
-        });
-      });
-
-      document.getElementById('btn-export-templates')?.addEventListener('click', () => {
-        this.downloadJson(this.templates, 'dqd-templates-catalog.json');
-      });
-
-      document.getElementById('btn-new-custom-template')?.addEventListener('click', () => {
-        this.showNewTemplateModal();
-      });
-    },
 
     applyTemplateToDoc(tpl) {
       this.currentDoc.documentType = tpl.documentType || tpl.name;
@@ -9448,162 +9184,6 @@ ${q.query || '-- No SQL specified'}
       this.currentDoc.remediation = tpl.remediation || "";
       this.currentDoc.executions = JSON.parse(JSON.stringify(tpl.executions || []));
       this.currentDoc.issues = JSON.parse(JSON.stringify(tpl.issues || []));
-    },
-
-    showNewTemplateModal() {
-      const activeProf = this.activeTeamProfile || 'data_quality';
-      this.openModal('Create New Template', `
-        <div class="form-group">
-          <label class="form-label required">Template Name</label>
-          <input type="text" id="tpl-in-name" class="form-control" placeholder="e.g. Bronze to Silver Trino Reconciler">
-        </div>
-        <div class="grid-cols-2">
-          <div class="form-group">
-            <label class="form-label">Category</label>
-            <input type="text" id="tpl-in-category" class="form-control" placeholder="e.g. Validation, Pipeline, Reconciliation">
-          </div>
-          <div class="form-group">
-            <label class="form-label">Team Discipline</label>
-            <select id="tpl-in-team-profile" class="form-control">
-              <option value="data_quality" ${activeProf === 'data_quality' ? 'selected' : ''}>🛡️ Data Quality</option>
-              <option value="data_analysis" ${activeProf === 'data_analysis' ? 'selected' : ''}>📈 Data Analysis</option>
-              <option value="data_engineering" ${activeProf === 'data_engineering' ? 'selected' : ''}>⚙️ Data Engineering</option>
-              <option value="data_modelling" ${activeProf === 'data_modelling' ? 'selected' : ''}>📐 Data Modelling</option>
-            </select>
-          </div>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Description</label>
-          <textarea id="tpl-in-desc" class="form-control" rows="2" placeholder="Brief summary of what this template documents and validates..."></textarea>
-        </div>
-        <div class="form-group">
-          <label class="form-label">Default SQL Dialect</label>
-          <select id="tpl-in-dialect" class="form-control">
-            <option value="Trino" selected>Trino (Default)</option>
-            <option value="Snowflake">Snowflake</option>
-            <option value="PostgreSQL">PostgreSQL</option>
-            <option value="MySQL">MySQL</option>
-            <option value="BigQuery">BigQuery</option>
-            <option value="Databricks">Databricks</option>
-            <option value="ANSI SQL">ANSI SQL</option>
-          </select>
-        </div>
-
-        <!-- SQL Query Editor -->
-        <div class="form-group" style="margin-top: 14px;">
-          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
-            <label class="form-label" style="margin-bottom: 0;">Template SQL Query</label>
-            <div style="display: flex; gap: 6px; align-items: center;">
-              <span class="badge badge-info" id="tpl-sql-dialect-badge">Trino</span>
-              <button type="button" class="btn btn-outline btn-sm" id="btn-tpl-sample-sql" style="padding: 2px 8px; font-size: 11px;">Sample Query</button>
-              <button type="button" class="btn btn-outline btn-sm" id="btn-tpl-clear-sql" style="padding: 2px 8px; font-size: 11px;">Clear</button>
-            </div>
-          </div>
-          <div style="border: 1px solid var(--surface-border-strong); border-radius: var(--border-radius-sm); overflow: hidden; background: #0f172a;">
-            <div style="display: flex; justify-content: space-between; align-items: center; padding: 6px 12px; background: #1e293b; border-bottom: 1px solid rgba(255,255,255,0.08); font-size: 11px; color: #94a3b8;">
-              <span>💻 SQL Query Editor</span>
-              <span id="tpl-sql-line-count">Lines: 1</span>
-            </div>
-            <textarea id="tpl-in-sql" class="form-control" style="background: #0f172a; color: #38bdf8; font-family: 'Consolas', 'Courier New', monospace; font-size: 13px; line-height: 1.5; border: none; border-radius: 0; padding: 12px; min-height: 160px; resize: vertical;" placeholder="-- Enter Trino template SQL query here...&#10;SELECT&#10;    customer_id,&#10;    COUNT(*) AS count&#10;FROM lakehouse_raw.customer_orders&#10;GROUP BY customer_id&#10;HAVING COUNT(*) > 1;" spellcheck="false"></textarea>
-          </div>
-        </div>
-      `, [
-        { label: 'Cancel', class: 'btn-outline', action: () => this.closeModal() },
-        { label: 'Save Template', class: 'btn-primary', action: async () => {
-          const name = document.getElementById('tpl-in-name')?.value.trim();
-          if (!name) { this.showToast('Template Name is required', 'warning'); return; }
-          const dialect = document.getElementById('tpl-in-dialect')?.value || 'Trino';
-          const sqlQuery = document.getElementById('tpl-in-sql')?.value.trim() || '';
-          const teamProfile = document.getElementById('tpl-in-team-profile')?.value || 'data_quality';
-          const desc = document.getElementById('tpl-in-desc')?.value.trim() || '';
-          const category = document.getElementById('tpl-in-category')?.value.trim() || 'Custom';
-
-          const tpl = {
-            id: 'tpl-custom-' + Date.now(),
-            name,
-            category,
-            teamProfile,
-            description: desc,
-            sqlDialect: dialect,
-            sqlQuery: sqlQuery,
-            sqlQueries: sqlQuery ? [{
-              id: 'Q-1',
-              title: `${name} Query`,
-              dialect: dialect,
-              query: sqlQuery,
-              notes: desc
-            }] : [],
-            rules: sqlQuery ? [{
-              id: `RULE-TPL-${Date.now().toString().slice(-4)}`,
-              name: `${name} Assertion`,
-              dimension: 'Completeness',
-              severity: 'Critical',
-              description: desc || `${name} Validation Rule`,
-              sql: sqlQuery,
-              expectedResult: '0 rows returned',
-              threshold: '0',
-              dialect: dialect
-            }] : [],
-            dataSource: { tables: [], mappings: [] },
-            isCustom: true,
-            createdAt: new Date().toISOString()
-          };
-
-          await this.dbPut('templates', tpl);
-          this.templates.unshift(tpl);
-          this.closeModal();
-          this.renderTemplates(document.getElementById('main-content-view'));
-          this.showToast(`Template "${name}" created successfully`, 'success');
-        }}
-      ]);
-
-      // Wire interactive controls inside the modal
-      const dialectSelect = document.getElementById('tpl-in-dialect');
-      const dialectBadge = document.getElementById('tpl-sql-dialect-badge');
-      const sqlTextarea = document.getElementById('tpl-in-sql');
-      const lineCountSpan = document.getElementById('tpl-sql-line-count');
-      const btnSample = document.getElementById('btn-tpl-sample-sql');
-      const btnClear = document.getElementById('btn-tpl-clear-sql');
-
-      if (dialectSelect && dialectBadge) {
-        dialectSelect.addEventListener('change', () => {
-          dialectBadge.textContent = dialectSelect.value;
-        });
-      }
-
-      if (sqlTextarea && lineCountSpan) {
-        const updateLines = () => {
-          const lines = sqlTextarea.value.split('\n').length;
-          lineCountSpan.textContent = `Lines: ${lines}`;
-        };
-        sqlTextarea.addEventListener('input', updateLines);
-        updateLines();
-      }
-
-      if (btnSample && sqlTextarea) {
-        btnSample.addEventListener('click', () => {
-          sqlTextarea.value = `-- Trino SQL Data Quality Validation Query
-SELECT 
-    order_id,
-    customer_id,
-    total_amount,
-    created_at
-FROM hive.production_lakehouse.orders
-WHERE order_id IS NULL 
-   OR total_amount < 0
-   OR created_at > CURRENT_TIMESTAMP;`;
-          if (lineCountSpan) {
-            lineCountSpan.textContent = `Lines: ${sqlTextarea.value.split('\n').length}`;
-          }
-        });
-      }
-
-      if (btnClear && sqlTextarea) {
-        btnClear.addEventListener('click', () => {
-          sqlTextarea.value = '';
-          if (lineCountSpan) lineCountSpan.textContent = 'Lines: 1';
-        });
-      }
     },
 
     // Modal SQL Editor Interactive Controls Helper
@@ -12068,8 +11648,8 @@ WHERE order_id IS NULL
               title: 'Start from Governance & Architecture Templates',
               icon: '⭐',
               location: 'Dashboard -> Templates',
-              actionTarget: 'templates',
-              actionLabel: '📋 Browse Templates',
+              actionTarget: 'dashboard',
+              actionLabel: '🏠 Open Dashboard',
               items: [
                 'With the <strong>Data Modelling</strong> profile active, Governance Policy & Architecture templates lead the Dashboard.',
                 'Organize domain models and policy docs inside color-coded <strong>Projects</strong> with tags.',
@@ -12256,9 +11836,6 @@ WHERE order_id IS NULL
               </button>
               <button class="btn btn-outline btn-sm btn-how-new-doc" data-profile="${activeTab}">
                 <span>➕ Create ${this.escapeHtml(currentDiscipline.name)} Document</span>
-              </button>
-              <button class="btn btn-outline btn-sm btn-how-view-templates" data-profile="${activeTab}">
-                <span>📋 Templates</span>
               </button>
             </div>
           </div>
@@ -12550,15 +12127,6 @@ WHERE order_id IS NULL
           this.currentDoc = null;
           this.currentEditorTab = 'tab-meta';
           this.navigateTo('editor');
-        });
-      });
-
-      // View templates for profile button
-      container.querySelectorAll('.btn-how-view-templates').forEach(btn => {
-        btn.addEventListener('click', () => {
-          const profileKey = btn.dataset.profile;
-          this.activeTplProfileFilter = profileKey || 'all';
-          this.navigateTo('templates');
         });
       });
 

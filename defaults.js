@@ -329,11 +329,11 @@ window.DQD_DEFAULT_SEARCH_KEYWORDS = [
   },
   {
     "id": "feat-templates",
-    "title": "Standardized Technical Templates Catalog",
+    "title": "Dashboard Document Templates",
     "category": "System Features",
     "type": "feature",
-    "view": "templates",
-    "description": "13 enterprise-grade documentation templates spanning validation rules, reconciliations, incidents, RCA, and dbt models.",
+    "view": "dashboard",
+    "description": "Profile-ordered document and breakdown templates launched directly from the Dashboard.",
     "filePath": "templates/templates_catalog.json",
     "fileType": "json",
     "keywords": [
@@ -343,8 +343,8 @@ window.DQD_DEFAULT_SEARCH_KEYWORDS = [
     ],
     "viewAction": {
       "type": "navigate",
-      "target": "templates",
-      "label": "Browse Templates"
+      "target": "dashboard",
+      "label": "Open Dashboard Templates"
     },
     "downloadAction": {
       "type": "download_file",
@@ -937,8 +937,8 @@ window.DQD_DEFAULT_SEARCH_KEYWORDS = [
     ],
     "viewAction": {
       "type": "navigate",
-      "target": "templates",
-      "label": "View Templates"
+      "target": "dashboard",
+      "label": "Open Dashboard"
     },
     "downloadAction": {
       "type": "download_file",

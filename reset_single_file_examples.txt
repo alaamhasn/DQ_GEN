@@ -1,0 +1,151 @@
+================================================================================
+reset_single_file.py — Usage Examples & Quick Reference
+================================================================================
+
+Script location:
+  c:\laragon\www\DQ\Data-Quality-Documenter\reset_single_file.py
+
+Default output:
+  c:\laragon\www\DQ\Data-Quality-Documenter\Data-Workspace-Documenter.html
+
+Notes:
+  - Uses Python 3 standard library only (zero external packages needed).
+  - Rebuilds a 100% offline standalone single-file HTML bundle from the
+    current source files (index.html, styles.css, config.js, JS modules,
+    bundled libs, search_keywords.json, logo.png, favicon.ico).
+  - Automatically resets author contact fields (username, useremail, userphone)
+    to null inside the inlined copy of config.js ONLY — config.js on disk is
+    never modified.
+  - Writes output atomically and automatically creates missing parent folders
+    when using --out.
+  - Prints the asset breakdown, output path, file size, mode, and SHA-256 hash.
+
+
+--------------------------------------------------------------------------------
+CLI OPTIONS
+--------------------------------------------------------------------------------
+  --out PATH
+      Custom output HTML file path (relative or absolute).
+      Default: Data-Workspace-Documenter.html next to reset_single_file.py.
+
+  --wipe-on-first-open
+      Injects a one-time boot script keyed by a unique build ID. The first time
+      a recipient opens that HTML file, it clears all DQD_* / dqd_* localStorage
+      keys, sessionStorage, and the IndexedDB database (DQD_Database_v1), then
+      reloads cleanly once (never loops on future opens).
+
+  --from-git
+      Restores Data-Workspace-Documenter.html directly from git HEAD instead
+      of rebuilding from current working-tree source files.
+      Cannot be combined with --wipe-on-first-open.
+
+  -h, --help
+      Displays built-in CLI help and exits.
+
+
+--------------------------------------------------------------------------------
+1. STANDARD CLEAN RESET / REBUILD (DEFAULT)
+--------------------------------------------------------------------------------
+Use this after editing source files to regenerate the clean default
+Data-Workspace-Documenter.html in place.
+
+# From inside Data-Quality-Documenter/
+python reset_single_file.py
+
+# From project root (c:\laragon\www\DQ)
+python Data-Quality-Documenter/reset_single_file.py
+
+
+--------------------------------------------------------------------------------
+2. EXPORT TO A CUSTOM FILE PATH (--out)
+--------------------------------------------------------------------------------
+Use this to save a clean copy without overwriting the main file.
+
+# Custom filename in current directory (from inside Data-Quality-Documenter/)
+python reset_single_file.py --out Data-Workspace-Documenter-Share.html
+
+# Save into a subfolder (created automatically if it does not exist)
+python reset_single_file.py --out dist/Data-Workspace-Documenter.html
+
+# Save directly to an absolute Windows path (e.g., Desktop or shared drive)
+python reset_single_file.py --out "C:\Users\alaam\Desktop\Data-Workspace-Documenter.html"
+
+# From project root to a custom folder
+python Data-Quality-Documenter/reset_single_file.py --out "exports/DQ-App-Clean.html"
+
+
+--------------------------------------------------------------------------------
+3. CLEAN RESET + WIPE BROWSER DATA ONCE ON FIRST OPEN (--wipe-on-first-open)
+--------------------------------------------------------------------------------
+Use this when sending the HTML to someone who previously opened an older copy
+and you want their browser to start completely fresh on first open.
+
+# Rebuild the default file with one-time first-open wipe
+python reset_single_file.py --wipe-on-first-open
+
+# Recommended: build a separate recipient-ready copy
+python reset_single_file.py --wipe-on-first-open --out Data-Workspace-Documenter-Clean.html
+
+# From project root to a custom path
+python Data-Quality-Documenter/reset_single_file.py --wipe-on-first-open --out "C:\Users\alaam\Desktop\Data-Workspace-Documenter-Clean.html"
+
+
+--------------------------------------------------------------------------------
+4. TIMESTAMPED SHARE / RELEASE BUILDS (POWERSHELL)
+--------------------------------------------------------------------------------
+Handy for keeping dated backups or sending versioned copies.
+
+# Standard dated build
+$d = Get-Date -Format "yyyy-MM-dd"
+python Data-Quality-Documenter/reset_single_file.py --out "exports/Data-Workspace-Documenter-$d.html"
+
+# Dated recipient build with one-time wipe
+$d = Get-Date -Format "yyyy-MM-dd"
+python Data-Quality-Documenter/reset_single_file.py --wipe-on-first-open --out "exports/Data-Workspace-Documenter-Clean-$d.html"
+
+
+--------------------------------------------------------------------------------
+5. RESTORE FROM GIT HEAD (--from-git)
+--------------------------------------------------------------------------------
+Use this to pull back the last committed version of Data-Workspace-Documenter.html
+without rebuilding from uncommitted edits.
+
+# Overwrite default Data-Workspace-Documenter.html with git HEAD version
+python reset_single_file.py --from-git
+
+# From project root
+python Data-Quality-Documenter/reset_single_file.py --from-git
+
+# Save the git HEAD version to a separate file for comparison/backup
+python reset_single_file.py --from-git --out Data-Workspace-Documenter-HEAD.html
+
+
+--------------------------------------------------------------------------------
+6. HELP
+--------------------------------------------------------------------------------
+python reset_single_file.py --help
+
+
+--------------------------------------------------------------------------------
+INVALID COMBINATION (NOT ALLOWED)
+--------------------------------------------------------------------------------
+# ERROR: --from-git cannot be combined with --wipe-on-first-open
+python reset_single_file.py --from-git --wipe-on-first-open
+
+
+--------------------------------------------------------------------------------
+COMMON WORKFLOWS
+--------------------------------------------------------------------------------
+A) Quick send to a brand-new user (from project root):
+   python Data-Quality-Documenter/reset_single_file.py --out "C:\Users\alaam\Desktop\Data-Workspace-Documenter.html"
+
+B) Send to an existing user to force a fresh clean slate once:
+   python Data-Quality-Documenter/reset_single_file.py --wipe-on-first-open --out "C:\Users\alaam\Desktop\Data-Workspace-Documenter-Fresh.html"
+
+C) Rebuild default bundle after code edits, then verify:
+   python Data-Quality-Documenter/reset_single_file.py
+   git -C Data-Quality-Documenter status --short
+
+D) Discard local single-file rebuild and return to last committed bundle:
+   python Data-Quality-Documenter/reset_single_file.py --from-git
+================================================================================

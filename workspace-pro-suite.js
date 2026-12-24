@@ -1319,25 +1319,136 @@
         `
       });
 
-      // Slide 2: Data Sources & Lineage
-      if (entries.length > 0 || graph.nodes.length > 0) {
+      // Slide 2: Target Data Sources table
+      if (entries.length > 0) {
         slides.push({
-          title: 'Target Table Paths & Lineage',
+          title: `Target Data Sources (${entries.length})`,
           render: () => `
-            ${entries.length > 0 ? `
-              <table class="lp-table" style="margin-bottom:18px;">
-                <thead><tr><th>#</th><th>Catalog</th><th>Schema</th><th>Table</th><th>Full Path</th></tr></thead>
+            <div class="ps-table-wrap">
+              <table class="lp-table ps-sources-table">
+                <thead><tr><th style="width:46px;">#</th><th>Catalog</th><th>Schema</th><th>Table</th><th>Full Table Path</th></tr></thead>
                 <tbody>
-                  ${entries.map((e, i) => `<tr><td>${i + 1}</td><td>${this.escapeHtml(e.catalog || '—')}</td><td>${this.escapeHtml(e.schema || '—')}</td><td>${this.escapeHtml(e.table || '—')}</td><td><strong>${this.escapeHtml(formatEntryPath(e) || '—')}</strong></td></tr>`).join('')}
+                  ${entries.map((e, i) => `
+                    <tr>
+                      <td><span class="ps-idx-badge">${i + 1}</span></td>
+                      <td>${this.escapeHtml(e.catalog || '—')}</td>
+                      <td>${this.escapeHtml(e.schema || '—')}</td>
+                      <td><strong>${this.escapeHtml(e.table || '—')}</strong></td>
+                      <td><code class="ps-path-code">${this.escapeHtml(formatEntryPath(e) || '—')}</code></td>
+                    </tr>
+                  `).join('')}
                 </tbody>
               </table>
-            ` : ''}
-            ${graph.nodes.length >= 2 ? `<div class="ps-lineage-wrap">${this.renderLineageGraphSvg(graph, { zoom: 0.95 })}</div>` : ''}
+            </div>
           `
         });
       }
 
-      // Slide 3: Breakdown Structure & Timeline
+      // Slide 3: Dedicated Executive Lineage & Architecture Flow Slide
+      if (graph.nodes.length > 0) {
+        const srcCount = graph.nodes.filter(n => n.kind === 'source').length;
+        const tgtCount = graph.nodes.filter(n => n.kind === 'target').length;
+        const stgCount = graph.nodes.filter(n => n.kind === 'stage').length;
+        const nodesById = new Map(graph.nodes.map(n => [n.id, n]));
+
+        slides.push({
+          title: 'Data Lineage & Architecture Flow',
+          isLineageSlide: true,
+          wide: true,
+          graph,
+          render: (_brkMode, ctx = {}) => {
+            const linZoom = Number(ctx.lineageZoom || 1);
+            const linTheme = ctx.isDark ? 'dark' : 'light';
+            const selId = String(ctx.selectedLineageNodeId || '').trim().toLowerCase();
+            const selNode = selId ? nodesById.get(selId) : null;
+
+            let inspectorHtml = `
+              <div class="ps-lineage-hint">
+                <span>💡 Click any node in the diagram to trace its upstream &amp; downstream lineage path and inspect details.</span>
+              </div>
+            `;
+            if (selNode) {
+              const upstream = graph.edges.filter(e => e.to === selNode.id).map(e => nodesById.get(e.from)).filter(Boolean);
+              const downstream = graph.edges.filter(e => e.from === selNode.id).map(e => nodesById.get(e.to)).filter(Boolean);
+              const metaItems = [];
+              if (selNode.meta?.owner) metaItems.push(`<span><small>Owner:</small> <strong>${this.escapeHtml(selNode.meta.owner)}</strong></span>`);
+              if (selNode.meta?.actionType) metaItems.push(`<span><small>Type:</small> <strong>${this.escapeHtml(selNode.meta.actionType)}</strong></span>`);
+              if (selNode.meta?.actionDate) metaItems.push(`<span><small>Date:</small> <strong>${this.escapeHtml(selNode.meta.actionDate)}</strong></span>`);
+              if (selNode.meta?.dialect) metaItems.push(`<span><small>Dialect:</small> <strong>${this.escapeHtml(selNode.meta.dialect)}</strong></span>`);
+
+              inspectorHtml = `
+                <div class="ps-lineage-inspector is-${this.escapeHtml(selNode.kind)}">
+                  <div class="ps-lin-insp-head">
+                    <div class="ps-lin-insp-title-row">
+                      <span class="ps-lin-kind-badge is-${this.escapeHtml(selNode.kind)}">${this.escapeHtml(selNode.kind.toUpperCase())}</span>
+                      <strong class="ps-lin-insp-title">${this.escapeHtml(selNode.label)}</strong>
+                      ${selNode.fullPath ? `<code class="ps-path-code">${this.escapeHtml(selNode.fullPath)}</code>` : (selNode.sub ? `<span class="ps-lin-insp-sub">${this.escapeHtml(selNode.sub)}</span>` : '')}
+                    </div>
+                    <div style="display:flex;gap:6px;align-items:center;flex-wrap:wrap;">
+                      ${selNode.fullPath ? `<button type="button" class="btn btn-outline btn-xs" id="btn-ps-lin-copy-path" data-path="${this.escapeHtml(selNode.fullPath)}">Copy Path</button>` : ''}
+                      <button type="button" class="btn btn-outline btn-xs" id="btn-ps-lin-clear-insp">Clear Focus</button>
+                    </div>
+                  </div>
+                  ${metaItems.length > 0 ? `<div class="ps-lin-meta-row">${metaItems.join('')}</div>` : ''}
+                  <div class="ps-lin-rel-grid">
+                    <div class="ps-lin-rel-col">
+                      <span class="ps-lin-rel-label">← Upstream (${upstream.length})</span>
+                      <div class="ps-lin-rel-chips">
+                        ${upstream.length > 0
+                          ? upstream.map(u => `<button type="button" class="ps-lin-jump-chip is-${this.escapeHtml(u.kind)}" data-jump-node="${this.escapeHtml(u.id)}">${this.escapeHtml(u.label)}</button>`).join('')
+                          : '<span class="ps-lin-none">Root / no upstream links</span>'}
+                      </div>
+                    </div>
+                    <div class="ps-lin-rel-col">
+                      <span class="ps-lin-rel-label">Downstream (${downstream.length}) →</span>
+                      <div class="ps-lin-rel-chips">
+                        ${downstream.length > 0
+                          ? downstream.map(d => `<button type="button" class="ps-lin-jump-chip is-${this.escapeHtml(d.kind)}" data-jump-node="${this.escapeHtml(d.id)}">${this.escapeHtml(d.label)}</button>`).join('')
+                          : '<span class="ps-lin-none">Leaf / no downstream links</span>'}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }
+
+            return `
+              <div class="ps-lineage-header">
+                <div class="ps-lineage-stats">
+                  <span class="ps-lineage-pill is-source"><i class="ps-lin-dot"></i><strong>${srcCount}</strong> Source${srcCount === 1 ? '' : 's'}</span>
+                  <span class="ps-lineage-pill is-target"><i class="ps-lin-dot"></i><strong>${tgtCount}</strong> Target${tgtCount === 1 ? '' : 's'}</span>
+                  ${stgCount > 0 ? `<span class="ps-lineage-pill is-stage"><i class="ps-lin-dot"></i><strong>${stgCount}</strong> Stage${stgCount === 1 ? '' : 's'}</span>` : ''}
+                  <span class="ps-lineage-pill is-link"><strong>${graph.edges.length}</strong> Link${graph.edges.length === 1 ? '' : 's'}</span>
+                </div>
+                <div class="ps-lineage-controls">
+                  ${selNode ? `<button type="button" class="btn btn-outline btn-xs" id="btn-ps-lin-clear" title="Clear node highlight">Reset Focus</button>` : ''}
+                  <div class="ps-lin-zoom-grp">
+                    <button type="button" class="btn btn-outline btn-xs" id="btn-ps-lin-zoom-out" title="Zoom out">−</button>
+                    <span class="ps-lin-zoom-val" id="ps-lin-zoom-val">${Math.round(linZoom * 100)}%</span>
+                    <button type="button" class="btn btn-outline btn-xs" id="btn-ps-lin-zoom-in" title="Zoom in">+</button>
+                  </div>
+                  <button type="button" class="btn btn-outline btn-xs" id="btn-ps-lin-fit" title="Fit diagram to slide">Fit</button>
+                  <button type="button" class="btn btn-outline btn-xs" id="btn-ps-lin-export" title="Export lineage diagram as SVG">⬇ SVG</button>
+                </div>
+              </div>
+              <div class="ps-lineage-stage" id="ps-lineage-stage">
+                <div class="ps-lineage-canvas-inner" id="ps-lineage-canvas-inner">
+                  ${this.renderLineageGraphSvg(graph, {
+                    zoom: linZoom,
+                    theme: linTheme,
+                    presentation: true,
+                    selectedNodeId: selId,
+                    showColumnHeaders: true
+                  })}
+                </div>
+              </div>
+              ${inspectorHtml}
+            `;
+          }
+        });
+      }
+
+      // Slide 4: Breakdown Structure & Timeline
       if (brkItems.length > 0) {
         slides.push({
           title: 'Breakdown Structure & Roadmap',
@@ -1427,6 +1538,9 @@
       const slides = this.buildPresentationSlides(target);
       let curIdx = Math.max(0, Math.min(slides.length - 1, startIdx));
       let brkSlideMode = 'tree';
+      let lineageZoom = 1;
+      let selectedLineageNodeId = '';
+      let hasAutoFittedLineage = false;
       let isDark = document.documentElement.getAttribute('data-theme') === 'dark';
 
       const overlay = document.createElement('div');
@@ -1435,6 +1549,17 @@
       overlay.setAttribute('role', 'dialog');
       overlay.setAttribute('aria-modal', 'true');
       document.body.appendChild(overlay);
+
+      const computeFitZoom = () => {
+        const stage = overlay.querySelector('#ps-lineage-stage');
+        const svg = stage?.querySelector('svg');
+        if (!stage || !svg) return 1;
+        const baseW = Number(svg.getAttribute('data-base-w')) || 0;
+        const availW = Math.max(280, stage.clientWidth - 40);
+        if (!baseW) return 1;
+        const fit = Math.min(1.08, Math.max(0.6, Math.round((availW / baseW) * 100) / 100));
+        return fit;
+      };
 
       const render = () => {
         const s = slides[curIdx];
@@ -1458,9 +1583,9 @@
             </div>
           </div>
           <div class="present-stage">
-            <div class="present-slide">
+            <div class="present-slide ${s.wide ? 'is-wide-slide' : ''}">
               <div class="present-slide-title">${this.escapeHtml(s.title)}</div>
-              <div class="present-slide-body">${s.render(brkSlideMode)}</div>
+              <div class="present-slide-body">${s.render(brkSlideMode, { isDark, lineageZoom, selectedLineageNodeId })}</div>
             </div>
           </div>
           <div class="present-footer">
@@ -1471,6 +1596,17 @@
             <button type="button" class="btn btn-primary btn-sm" id="btn-ps-next" ${curIdx >= slides.length - 1 ? 'disabled' : ''}>Next →</button>
           </div>
         `;
+
+        // Smart initial fit on Lineage slide when diagram exceeds stage width
+        if (s.isLineageSlide && !hasAutoFittedLineage) {
+          hasAutoFittedLineage = true;
+          const fit = computeFitZoom();
+          if (fit < 0.99) {
+            lineageZoom = fit;
+            render();
+            return;
+          }
+        }
 
         overlay.querySelector('#btn-ps-prev')?.addEventListener('click', () => { if (curIdx > 0) { curIdx--; render(); } });
         overlay.querySelector('#btn-ps-next')?.addEventListener('click', () => { if (curIdx < slides.length - 1) { curIdx++; render(); } });
@@ -1489,6 +1625,62 @@
             if (q && q.query) navigator.clipboard?.writeText(q.query).then(() => this.showToast('SQL copied', 'success'));
           });
         });
+
+        // Lineage Slide Interactive Bindings
+        if (s.isLineageSlide) {
+          overlay.querySelector('#btn-ps-lin-zoom-in')?.addEventListener('click', () => {
+            lineageZoom = Math.min(1.85, Math.round((lineageZoom + 0.15) * 100) / 100);
+            render();
+          });
+          overlay.querySelector('#btn-ps-lin-zoom-out')?.addEventListener('click', () => {
+            lineageZoom = Math.max(0.45, Math.round((lineageZoom - 0.15) * 100) / 100);
+            render();
+          });
+          overlay.querySelector('#btn-ps-lin-fit')?.addEventListener('click', () => {
+            lineageZoom = computeFitZoom();
+            render();
+          });
+          overlay.querySelector('#btn-ps-lin-clear')?.addEventListener('click', () => {
+            selectedLineageNodeId = '';
+            render();
+          });
+          overlay.querySelector('#btn-ps-lin-clear-insp')?.addEventListener('click', () => {
+            selectedLineageNodeId = '';
+            render();
+          });
+          overlay.querySelector('#btn-ps-lin-export')?.addEventListener('click', () => {
+            const svgEl = overlay.querySelector('#ps-lineage-stage svg');
+            if (!svgEl) return;
+            const blob = new Blob([svgEl.outerHTML], { type: 'image/svg+xml;charset=utf-8' });
+            downloadBlob(blob, `${target.id || 'lineage'}-architecture.svg`);
+            this.showToast('Lineage SVG exported', 'success');
+          });
+          overlay.querySelector('#btn-ps-lin-copy-path')?.addEventListener('click', (e) => {
+            const p = e.currentTarget.dataset.path || '';
+            if (p) navigator.clipboard?.writeText(p).then(() => this.showToast('Table path copied', 'success'));
+          });
+          overlay.querySelectorAll('.ps-lineage-node').forEach(nodeEl => {
+            nodeEl.addEventListener('click', (e) => {
+              e.stopPropagation();
+              const nid = nodeEl.getAttribute('data-node-id') || '';
+              selectedLineageNodeId = (selectedLineageNodeId === nid) ? '' : nid;
+              render();
+            });
+          });
+          overlay.querySelectorAll('[data-jump-node]').forEach(chip => {
+            chip.addEventListener('click', () => {
+              selectedLineageNodeId = chip.getAttribute('data-jump-node') || '';
+              render();
+            });
+          });
+          overlay.querySelector('#ps-lineage-stage')?.addEventListener('click', (e) => {
+            if (e.target.closest('.ps-lineage-node')) return;
+            if (selectedLineageNodeId) {
+              selectedLineageNodeId = '';
+              render();
+            }
+          });
+        }
       };
 
       this._presentKeyHandler = (e) => {

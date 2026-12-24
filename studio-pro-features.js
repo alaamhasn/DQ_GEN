@@ -416,85 +416,196 @@
       const nodeMap = new Map();
       const edgeSet = new Set();
 
-      const addNode = (id, label, sub, kind, fullPath = '') => {
+      const addNode = (id, label, sub, kind, fullPath = '', extra = {}) => {
         const key = String(id).toLowerCase();
-        if (nodeMap.has(key)) return nodeMap.get(key);
-        const node = { id: key, label, sub, kind, fullPath };
+        if (nodeMap.has(key)) {
+          const existing = nodeMap.get(key);
+          // Upgrade metadata if previously sparse
+          if (!existing.fullPath && fullPath) existing.fullPath = fullPath;
+          if (extra.meta && !existing.meta) existing.meta = extra.meta;
+          return existing;
+        }
+        const node = {
+          id: key,
+          label,
+          sub,
+          kind,
+          fullPath,
+          catalog: extra.catalog || '',
+          schema: extra.schema || '',
+          table: extra.table || '',
+          meta: extra.meta || null
+        };
         nodeMap.set(key, node);
         nodes.push(node);
         return node;
       };
 
-      const addEdge = (fromId, toId) => {
+      const addEdge = (fromId, toId, label = '') => {
         if (!fromId || !toId || fromId === toId) return;
         const ek = `${fromId}->${toId}`;
         if (edgeSet.has(ek)) return;
         edgeSet.add(ek);
-        edges.push({ from: fromId, to: toId });
+        edges.push({ from: fromId, to: toId, label });
       };
 
       if (!targetDoc) return { nodes, edges };
 
-      // 1. SQL-derived sources & targets
+      // Helper to normalize any table entry or string into { fullPath, catalog, schema, table }
+      const normTableObj = (entry) => {
+        if (!entry) return null;
+        if (typeof entry === 'string') {
+          const fp = entry.trim();
+          if (!fp) return null;
+          const p = this.parseFullTablePath ? this.parseFullTablePath(fp) : { catalog: '', schema: '', table: fp };
+          return { fullPath: fp, catalog: p.catalog || '', schema: p.schema || '', table: p.table || fp };
+        }
+        const fp = formatEntryPath(entry) || String(entry.fullPath || '').trim();
+        if (!fp) return null;
+        const p = this.parseFullTablePath ? this.parseFullTablePath(fp) : { catalog: '', schema: '', table: fp };
+        return {
+          fullPath: fp,
+          catalog: entry.catalog || p.catalog || '',
+          schema: entry.schema || p.schema || '',
+          table: entry.table || p.table || fp
+        };
+      };
+
+      // 1. Collect declared tables first (dataSource.tableEntries + breakdown technicalContext tables)
+      const declaredTables = [];
+      const declaredSeen = new Set();
+      const pushDeclared = (raw) => {
+        const info = normTableObj(raw);
+        if (!info) return;
+        const k = info.fullPath.toLowerCase();
+        if (declaredSeen.has(k)) return;
+        declaredSeen.add(k);
+        declaredTables.push(info);
+      };
+      if (targetDoc.dataSource && Array.isArray(targetDoc.dataSource.tableEntries)) {
+        targetDoc.dataSource.tableEntries.forEach(pushDeclared);
+      }
+      if (targetDoc.breakdown?.technicalContext && Array.isArray(targetDoc.breakdown.technicalContext.tables)) {
+        targetDoc.breakdown.technicalContext.tables.forEach(pushDeclared);
+      }
+
+      // 2. Collect SQL queries (document sqlQueries + breakdown item snippets)
       const sqlTexts = [];
       if (Array.isArray(targetDoc.sqlQueries)) {
         targetDoc.sqlQueries.forEach((q, idx) => {
           if (q && q.query && q.query.trim()) {
-            sqlTexts.push({ label: q.title || `Query ${idx + 1}`, sql: q.query });
+            sqlTexts.push({ label: q.title || `Query ${idx + 1}`, sql: q.query, dialect: q.dialect || '' });
           }
         });
       } else if (targetDoc.sqlQuery && targetDoc.sqlQuery.trim()) {
-        sqlTexts.push({ label: 'Primary Query', sql: targetDoc.sqlQuery });
+        sqlTexts.push({ label: 'Primary Query', sql: targetDoc.sqlQuery, dialect: '' });
+      }
+      const walkSnippets = (items) => {
+        if (!Array.isArray(items)) return;
+        items.forEach(it => {
+          if (!it || typeof it !== 'object') return;
+          if (Array.isArray(it.snippets)) {
+            it.snippets.forEach((sn, si) => {
+              const code = String(sn?.code || sn?.sql || sn?.query || '').trim();
+              if (code && /\b(from|join|into|table|view)\b/i.test(code)) {
+                sqlTexts.push({ label: sn.title || `${it.title || 'Item'} SQL ${si + 1}`, sql: code, dialect: sn.dialect || '' });
+              }
+            });
+          }
+          if (Array.isArray(it.children)) walkSnippets(it.children);
+        });
+      };
+      if (targetDoc.breakdown && Array.isArray(targetDoc.breakdown.items)) {
+        walkSnippets(targetDoc.breakdown.items);
       }
 
       const sqlSourceIds = [];
+      const sqlSourceSet = new Set();
       const sqlTargetIds = [];
+      const sqlTargetSet = new Set();
+      const pendingSelectQueries = [];
 
       sqlTexts.forEach((qObj, qIdx) => {
         const ex = this.extractTablesAndColumnsFromSql(qObj.sql);
         const sIds = ex.sources.map(fp => {
           const parsed = this.parseFullTablePath ? this.parseFullTablePath(fp) : { catalog: '', schema: '', table: fp };
-          const n = addNode(`tbl:${fp}`, parsed.table || fp, [parsed.catalog, parsed.schema].filter(Boolean).join('.') || 'source', 'source', fp);
-          sqlSourceIds.push(n.id);
+          const n = addNode(`tbl:${fp}`, parsed.table || fp, [parsed.catalog, parsed.schema].filter(Boolean).join('.') || 'source', 'source', fp, {
+            catalog: parsed.catalog || '',
+            schema: parsed.schema || '',
+            table: parsed.table || fp
+          });
+          if (!sqlSourceSet.has(n.id)) { sqlSourceSet.add(n.id); sqlSourceIds.push(n.id); }
           return n.id;
         });
         const tIds = ex.targets.map(fp => {
           const parsed = this.parseFullTablePath ? this.parseFullTablePath(fp) : { catalog: '', schema: '', table: fp };
-          const n = addNode(`tbl:${fp}`, parsed.table || fp, [parsed.catalog, parsed.schema].filter(Boolean).join('.') || 'target', 'target', fp);
-          sqlTargetIds.push(n.id);
+          const n = addNode(`tbl:${fp}`, parsed.table || fp, [parsed.catalog, parsed.schema].filter(Boolean).join('.') || 'target', 'target', fp, {
+            catalog: parsed.catalog || '',
+            schema: parsed.schema || '',
+            table: parsed.table || fp
+          });
+          if (!sqlTargetSet.has(n.id)) { sqlTargetSet.add(n.id); sqlTargetIds.push(n.id); }
           return n.id;
         });
 
         if (sIds.length > 0 && tIds.length > 0) {
-          sIds.forEach(s => tIds.forEach(t => addEdge(s, t)));
+          sIds.forEach(s => tIds.forEach(t => addEdge(s, t, 'TRANSFORM')));
         } else if (sIds.length > 0 && tIds.length === 0) {
-          const qNode = addNode(`sql:${qIdx}`, qObj.label.slice(0, 22), 'SQL Query', 'stage', '');
-          sIds.forEach(s => addEdge(s, qNode.id));
+          pendingSelectQueries.push({ qIdx, label: qObj.label, dialect: qObj.dialect, sIds });
         }
       });
 
-      // 2. Configured Data Source tableEntries
-      const entries = (targetDoc.dataSource && Array.isArray(targetDoc.dataSource.tableEntries))
-        ? targetDoc.dataSource.tableEntries
-        : [];
-      entries.forEach(entry => {
-        const fp = formatEntryPath(entry);
-        if (!fp) return;
-        const kind = sqlSourceIds.includes(`tbl:${fp.toLowerCase()}`) ? 'source' : 'target';
-        addNode(`tbl:${fp}`, entry.table || fp, [entry.catalog, entry.schema].filter(Boolean).join('.') || 'table', kind, fp);
+      // 3. Add declared tables as nodes (targets unless already SQL-detected strictly as sources)
+      const declaredTargetIds = [];
+      declaredTables.forEach(info => {
+        const key = `tbl:${info.fullPath.toLowerCase()}`;
+        const isOnlySource = sqlSourceSet.has(key) && !sqlTargetSet.has(key);
+        const kind = isOnlySource ? 'source' : 'target';
+        const n = addNode(`tbl:${info.fullPath}`, info.table || info.fullPath, [info.catalog, info.schema].filter(Boolean).join('.') || 'table', kind, info.fullPath, {
+          catalog: info.catalog,
+          schema: info.schema,
+          table: info.table
+        });
+        if (kind === 'target' && !declaredTargetIds.includes(n.id)) declaredTargetIds.push(n.id);
       });
 
-      // 3. Breakdown root stages (if enabled)
+      // 4. Connect SELECT-only SQL queries cleanly to declared targets (or query stage fallback)
+      pendingSelectQueries.forEach(pq => {
+        const targetIds = declaredTargetIds.filter(id => !pq.sIds.includes(id));
+        if (targetIds.length > 0) {
+          pq.sIds.forEach(s => targetIds.forEach(t => addEdge(s, t, 'FEEDS')));
+        } else {
+          const qNode = addNode(`sql:${pq.qIdx}`, pq.label.slice(0, 26), pq.dialect ? `${pq.dialect} Query` : 'SQL Query', 'stage', '', {
+            meta: { type: 'SQL Query', dialect: pq.dialect || 'SQL' }
+          });
+          pq.sIds.forEach(s => addEdge(s, qNode.id, 'READS'));
+        }
+      });
+
+      // 5. Breakdown root stages (if enabled)
       const brkItems = (targetDoc.breakdown && Array.isArray(targetDoc.breakdown.items))
         ? targetDoc.breakdown.items.filter(it => (it.level || 0) === 0 && (it.title || '').trim())
         : [];
-      if (brkItems.length > 0 && Array.isArray(targetDoc.enabledModules) && targetDoc.enabledModules.includes('breakdown')) {
+      const brkEnabled = Array.isArray(targetDoc.enabledModules)
+        ? targetDoc.enabledModules.includes('breakdown')
+        : brkItems.length > 0;
+      if (brkItems.length > 0 && brkEnabled) {
         let prevStageId = null;
-        const anchorIds = sqlTargetIds.length > 0 ? sqlTargetIds : sqlSourceIds.slice(0, 1);
+        const anchorIds = sqlTargetIds.length > 0
+          ? sqlTargetIds
+          : (declaredTargetIds.length > 0 ? declaredTargetIds : sqlSourceIds.slice(0, 2));
         brkItems.slice(0, 6).forEach((it, idx) => {
-          const st = addNode(`stage:${idx}`, it.title.slice(0, 22), it.actionType || 'Stage', 'stage', '');
-          if (prevStageId) addEdge(prevStageId, st.id);
-          else anchorIds.forEach(aid => addEdge(aid, st.id));
+          const subParts = [it.actionType, it.owner].filter(Boolean);
+          const st = addNode(`stage:${idx}`, it.title.trim().slice(0, 28), subParts.join(' · ') || 'Stage', 'stage', '', {
+            meta: {
+              type: 'Breakdown Stage',
+              owner: it.owner || '',
+              actionType: it.actionType || '',
+              actionDate: it.actionDate || ''
+            }
+          });
+          if (prevStageId) addEdge(prevStageId, st.id, 'NEXT');
+          else anchorIds.forEach(aid => addEdge(aid, st.id, 'STAGE'));
           prevStageId = st.id;
         });
       }
@@ -504,73 +615,327 @@
 
     renderLineageGraphSvg(graph, options = {}) {
       const zoom = Number(options.zoom || 1);
+      const presentation = Boolean(options.presentation);
+      const showColumnHeaders = options.showColumnHeaders !== false;
+      const selectedNodeId = String(options.selectedNodeId || '').trim().toLowerCase();
+      const isDark = options.theme === 'dark'
+        ? true
+        : (options.theme === 'light'
+          ? false
+          : (typeof document !== 'undefined' && document.documentElement.getAttribute('data-theme') === 'dark'));
+
       const nodes = graph?.nodes || [];
       const edges = graph?.edges || [];
       if (nodes.length === 0) {
         return `<div class="lineage-empty">Add <strong>Target Table Paths</strong> or <strong>SQL queries</strong> to generate an interactive lineage diagram.</div>`;
       }
 
-      const colOrder = { source: 0, target: 1, stage: 2 };
+      // Unique SVG defs ID per render to avoid cross-instance DOM collisions
+      this._lineageSvgSeq = (this._lineageSvgSeq || 0) + 1;
+      const uid = this._lineageSvgSeq;
+      const arrowId = `lin-arrow-${uid}`;
+      const arrowFocusId = `lin-arrow-focus-${uid}`;
+      const shadowId = `lin-shadow-${uid}`;
+      const glowId = `lin-glow-${uid}`;
+
+      // Theme palettes
+      const pal = isDark ? {
+        laneBg: 'rgba(255, 255, 255, 0.03)',
+        laneBorder: 'rgba(148, 163, 184, 0.14)',
+        headerText: '#94A3B8',
+        cardBg: '#1E293B',
+        cardBorder: 'rgba(148, 163, 184, 0.24)',
+        titleText: '#F8FAFC',
+        subText: '#94A3B8',
+        edge: '#6366F1',
+        edgeFocus: '#A5B4FC',
+        edgePillBg: '#0F172A',
+        edgePillBorder: 'rgba(129, 140, 248, 0.4)',
+        edgePillText: '#C7D2FE',
+        portFill: '#1E293B',
+        shadowOpacity: '0.45',
+        kinds: {
+          source: { accent: '#34D399', soft: 'rgba(16, 185, 129, 0.16)', text: '#6EE7B7', label: 'SOURCE' },
+          target: { accent: '#818CF8', soft: 'rgba(99, 102, 241, 0.18)', text: '#C7D2FE', label: 'TARGET' },
+          stage:  { accent: '#C084FC', soft: 'rgba(168, 85, 247, 0.18)', text: '#E9D5FF', label: 'STAGE' }
+        }
+      } : {
+        laneBg: 'rgba(15, 23, 42, 0.025)',
+        laneBorder: 'rgba(148, 163, 184, 0.25)',
+        headerText: '#475569',
+        cardBg: '#FFFFFF',
+        cardBorder: '#E2E8F0',
+        titleText: '#0F172A',
+        subText: '#64748B',
+        edge: '#818CF8',
+        edgeFocus: '#4F46E5',
+        edgePillBg: '#FFFFFF',
+        edgePillBorder: '#C7D2FE',
+        edgePillText: '#4F46E5',
+        portFill: '#FFFFFF',
+        shadowOpacity: '0.10',
+        kinds: {
+          source: { accent: '#10B981', soft: '#ECFDF5', text: '#047857', label: 'SOURCE' },
+          target: { accent: '#5B5CE6', soft: '#EEF0FE', text: '#4338CA', label: 'TARGET' },
+          stage:  { accent: '#8B5CF6', soft: '#F5F3FF', text: '#6D28D9', label: 'STAGE' }
+        }
+      };
+
+      const colMeta = [
+        { key: 'source', title: 'UPSTREAM SOURCES', accent: pal.kinds.source.accent },
+        { key: 'target', title: 'TARGET TABLES', accent: pal.kinds.target.accent },
+        { key: 'stage',  title: 'PIPELINE / STAGES', accent: pal.kinds.stage.accent }
+      ];
       const cols = [[], [], []];
+      const colOrder = { source: 0, target: 1, stage: 2 };
       nodes.forEach(n => {
         const c = colOrder[n.kind] !== undefined ? colOrder[n.kind] : 1;
         cols[c].push(n);
       });
-      const activeCols = cols.filter(c => c.length > 0);
+      const activeCols = cols.map((items, idx) => ({ items, meta: colMeta[idx] })).filter(c => c.items.length > 0);
 
-      const nodeW = 196;
-      const nodeH = 56;
-      const colGap = 72;
-      const rowGap = 20;
-      const padX = 28;
-      const padY = 26;
+      // Compute layout geometry
+      const nodeW = presentation ? 244 : 212;
+      const nodeH = presentation ? 74 : 62;
+      const colGap = presentation ? 104 : 78;
+      const rowGap = presentation ? 24 : 20;
+      const headerH = showColumnHeaders ? (presentation ? 44 : 36) : 0;
+      const padX = presentation ? 34 : 24;
+      const padY = presentation ? 26 : 20;
+      const lanePad = presentation ? 14 : 10;
 
-      const maxRows = Math.max(1, ...activeCols.map(c => c.length));
-      const baseW = Math.max(540, padX * 2 + activeCols.length * nodeW + Math.max(0, activeCols.length - 1) * colGap);
-      const baseH = Math.max(150, padY * 2 + maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap);
+      const maxRows = Math.max(1, ...activeCols.map(c => c.items.length));
+      const baseW = Math.max(
+        presentation ? 620 : 520,
+        padX * 2 + activeCols.length * nodeW + Math.max(0, activeCols.length - 1) * colGap
+      );
+      const colAreaH = maxRows * nodeH + Math.max(0, maxRows - 1) * rowGap;
+      const hasLoopBack = edges.some(e => {
+        const nf = nodes.find(n => n.id === e.from);
+        const nt = nodes.find(n => n.id === e.to);
+        return nf && nt && (colOrder[nt.kind] ?? 1) < (colOrder[nf.kind] ?? 1);
+      });
+      const baseH = Math.max(180, padY * 2 + headerH + colAreaH + (hasLoopBack ? 34 : 0));
 
       const coords = new Map();
-      activeCols.forEach((colNodes, ci) => {
+      const laneRects = [];
+      const totalColsW = activeCols.length * nodeW + Math.max(0, activeCols.length - 1) * colGap;
+      const startX = (baseW - totalColsW) / 2;
+
+      activeCols.forEach((colObj, ci) => {
+        const colNodes = colObj.items;
         const totalColH = colNodes.length * nodeH + Math.max(0, colNodes.length - 1) * rowGap;
-        const startY = (baseH - totalColH) / 2;
-        const x = padX + ci * (nodeW + colGap);
+        const startY = padY + headerH + (colAreaH - totalColH) / 2;
+        const x = startX + ci * (nodeW + colGap);
+        laneRects.push({
+          x: x - lanePad,
+          y: padY - 6,
+          w: nodeW + lanePad * 2,
+          h: headerH + colAreaH + 14,
+          title: colObj.meta.title,
+          count: colNodes.length,
+          accent: colObj.meta.accent,
+          centerX: x + nodeW / 2
+        });
         colNodes.forEach((n, ri) => {
-          coords.set(n.id, { x, y: startY + ri * (nodeH + rowGap) });
+          coords.set(n.id, { x, y: startY + ri * (nodeH + rowGap), col: ci, row: ri });
         });
       });
 
-      const strokeForKind = (k) => k === 'source' ? '#10B981' : (k === 'stage' ? '#7C6FF7' : '#5B5CE6');
-      const fillForKind = (k) => k === 'source' ? '#ECFDF5' : (k === 'stage' ? '#F3F0FF' : '#EEF0FE');
-      const labelForKind = (k) => k === 'source' ? 'SOURCE' : (k === 'stage' ? 'STAGE' : 'TARGET');
+      // Compute connected ports for crisp connection dots
+      const inLeft = new Set(), outRight = new Set(), outBottom = new Set(), inTop = new Set(), inRight = new Set();
+      edges.forEach(e => {
+        const a = coords.get(e.from);
+        const b = coords.get(e.to);
+        if (!a || !b) return;
+        if (b.col > a.col) {
+          outRight.add(e.from);
+          inLeft.add(e.to);
+        } else if (b.col === a.col) {
+          if (b.row === a.row + 1) {
+            outBottom.add(e.from);
+            inTop.add(e.to);
+          } else {
+            outRight.add(e.from);
+            inRight.add(e.to);
+          }
+        } else {
+          outBottom.add(e.from);
+          inTop.add(e.to);
+        }
+      });
 
-      const edgePaths = edges.map(e => {
+      // Compute BFS focus set if a node is selected
+      const hasFocus = Boolean(selectedNodeId && coords.has(selectedNodeId));
+      const focusedNodes = new Set();
+      const focusedEdges = new Set();
+      if (hasFocus) {
+        focusedNodes.add(selectedNodeId);
+        // Upstream BFS
+        const qUp = [selectedNodeId];
+        const visUp = new Set([selectedNodeId]);
+        while (qUp.length) {
+          const cur = qUp.shift();
+          edges.forEach((e, idx) => {
+            if (e.to === cur) {
+              focusedEdges.add(idx);
+              if (!visUp.has(e.from)) {
+                visUp.add(e.from);
+                focusedNodes.add(e.from);
+                qUp.push(e.from);
+              }
+            }
+          });
+        }
+        // Downstream BFS
+        const qDn = [selectedNodeId];
+        const visDn = new Set([selectedNodeId]);
+        while (qDn.length) {
+          const cur = qDn.shift();
+          edges.forEach((e, idx) => {
+            if (e.from === cur) {
+              focusedEdges.add(idx);
+              if (!visDn.has(e.to)) {
+                visDn.add(e.to);
+                focusedNodes.add(e.to);
+                qDn.push(e.to);
+              }
+            }
+          });
+        }
+      }
+
+      // Swimlanes & Column Headers
+      const laneEls = showColumnHeaders ? laneRects.map(lr => {
+        const hdrText = `${lr.title} · ${lr.count}`;
+        return `
+          <g class="lineage-lane">
+            <rect x="${lr.x}" y="${lr.y}" width="${lr.w}" height="${lr.h}" rx="14" fill="${pal.laneBg}" stroke="${pal.laneBorder}" stroke-width="1" />
+            <circle cx="${lr.x + 18}" cy="${lr.y + 22}" r="4" fill="${lr.accent}" />
+            <text x="${lr.x + 28}" y="${lr.y + 26}" font-size="${presentation ? '10.5' : '9.5'}" font-weight="800" fill="${pal.headerText}" letter-spacing="0.06em" font-family="Inter, system-ui, -apple-system, sans-serif">${this.escapeHtml(hdrText)}</text>
+          </g>
+        `;
+      }).join('') : '';
+
+      // Smart edge routing
+      const showEdgeLabels = presentation && edges.length <= 8;
+      const edgeEls = edges.map((e, idx) => {
         const a = coords.get(e.from);
         const b = coords.get(e.to);
         if (!a || !b) return '';
-        const x1 = a.x + nodeW;
-        const y1 = a.y + nodeH / 2;
-        const x2 = b.x;
-        const y2 = b.y + nodeH / 2;
-        const cx = Math.abs(x2 - x1) * 0.5;
-        return `<path d="M ${x1} ${y1} C ${x1 + cx} ${y1}, ${x2 - cx} ${y2}, ${x2 - 2} ${y2}" fill="none" stroke="#818CF8" stroke-width="2" marker-end="url(#lineage-arrow)" />`;
+        const isFocused = hasFocus && focusedEdges.has(idx);
+        const opacity = hasFocus ? (isFocused ? '1' : '0.18') : '0.92';
+        const strokeColor = isFocused ? pal.edgeFocus : pal.edge;
+        const strokeW = isFocused ? '2.8' : (presentation ? '2.1' : '1.8');
+        const marker = `url(#${isFocused ? arrowFocusId : arrowId})`;
+
+        let d = '';
+        let dash = '';
+        let labelPos = null;
+
+        if (b.col > a.col) {
+          const x1 = a.x + nodeW;
+          const y1 = a.y + nodeH / 2;
+          const x2 = b.x;
+          const y2 = b.y + nodeH / 2;
+          const cx = Math.max(36, Math.abs(x2 - x1) * 0.48);
+          d = `M ${x1} ${y1} C ${x1 + cx} ${y1}, ${x2 - cx} ${y2}, ${x2 - 3} ${y2}`;
+          // Position label squarely on the cubic Bezier at t=0.45
+          const t = 0.45, mt = 1 - t;
+          const bx = mt*mt*mt*x1 + 3*mt*mt*t*(x1+cx) + 3*mt*t*t*(x2-cx) + t*t*t*x2;
+          const by = mt*mt*mt*y1 + 3*mt*mt*t*y1 + 3*mt*t*t*y2 + t*t*t*y2;
+          labelPos = { x: bx, y: by };
+        } else if (b.col === a.col) {
+          if (b.row === a.row + 1) {
+            const x1 = a.x + nodeW / 2;
+            const y1 = a.y + nodeH;
+            const y2 = b.y - 3;
+            d = `M ${x1} ${y1} L ${x1} ${y2}`;
+          } else {
+            const x1 = a.x + nodeW;
+            const y1 = a.y + nodeH / 2;
+            const y2 = b.y + nodeH / 2;
+            const gutterX = x1 + (presentation ? 28 : 22);
+            d = `M ${x1} ${y1} C ${gutterX} ${y1}, ${gutterX} ${y2}, ${x1 + 3} ${y2}`;
+          }
+        } else {
+          // Backward loop cleanly beneath lower node
+          const x1 = a.x + nodeW / 2;
+          const y1 = a.y + nodeH;
+          const x2 = b.x + nodeW / 2;
+          const y2 = b.y + nodeH + 3;
+          const arcY = Math.max(y1, y2) + 36;
+          d = `M ${x1} ${y1} C ${x1} ${arcY}, ${x2} ${arcY}, ${x2} ${y2}`;
+          dash = 'stroke-dasharray="5 4"';
+        }
+
+        const pillHtml = (showEdgeLabels && e.label && labelPos && (b.col - a.col === 1))
+          ? (() => {
+              const txt = this.escapeHtml(e.label);
+              const pw = Math.max(46, e.label.length * 6.2 + 14);
+              return `
+                <g opacity="${opacity}">
+                  <rect x="${labelPos.x - pw / 2}" y="${labelPos.y - 9}" width="${pw}" height="17" rx="8.5" fill="${pal.edgePillBg}" stroke="${isFocused ? pal.edgeFocus : pal.edgePillBorder}" stroke-width="1" />
+                  <text x="${labelPos.x}" y="${labelPos.y + 3}" text-anchor="middle" font-size="8.2" font-weight="800" fill="${pal.edgePillText}" letter-spacing="0.04em" font-family="Inter, system-ui, -apple-system, sans-serif">${txt}</text>
+                </g>
+              `;
+            })()
+          : '';
+
+        return `
+          <g class="lineage-edge" style="transition: opacity 0.18s ease;">
+            <path d="${d}" fill="none" stroke="${strokeColor}" stroke-width="${strokeW}" ${dash} opacity="${opacity}" stroke-linecap="round" marker-end="${marker}" />
+            ${pillHtml}
+          </g>
+        `;
       }).join('');
 
+      // Node Cards
       const nodeEls = nodes.map(n => {
         const p = coords.get(n.id);
         if (!p) return '';
-        const accent = strokeForKind(n.kind);
-        const tint = fillForKind(n.kind);
-        const clickable = Boolean(n.fullPath);
-        const titleTxt = this.escapeHtml(n.label.length > 23 ? n.label.slice(0, 22) + '…' : n.label);
-        const subTxt = this.escapeHtml(n.sub.length > 27 ? n.sub.slice(0, 26) + '…' : n.sub);
+        const kPal = pal.kinds[n.kind] || pal.kinds.target;
+        const isSelected = hasFocus && n.id === selectedNodeId;
+        const isInPath = !hasFocus || focusedNodes.has(n.id);
+        const opacity = hasFocus ? (isInPath ? '1' : '0.24') : '1';
+        const clickable = Boolean(presentation || n.fullPath);
+
+        const maxTitleLen = presentation ? 26 : 22;
+        const maxSubLen = presentation ? 30 : 25;
+        const titleRaw = String(n.label || n.id);
+        const subRaw = String(n.sub || '');
+        const titleTxt = this.escapeHtml(titleRaw.length > maxTitleLen ? titleRaw.slice(0, maxTitleLen - 1) + '…' : titleRaw);
+        const subTxt = this.escapeHtml(subRaw.length > maxSubLen ? subRaw.slice(0, maxSubLen - 1) + '…' : subRaw);
+
+        const badgeY = p.y + (presentation ? 11 : 9);
+        const titleY = p.y + (presentation ? 41 : 34);
+        const subY = p.y + (presentation ? 59 : 49);
+        const badgeTxt = kPal.label;
+        const badgeW = badgeTxt.length * 6.4 + 20;
+        const filterAttr = isSelected ? `url(#${glowId})` : `url(#${shadowId})`;
+        const strokeAttr = isSelected ? kPal.accent : (hasFocus && isInPath ? kPal.accent : pal.cardBorder);
+        const strokeW = isSelected ? '2.4' : (hasFocus && isInPath ? '1.8' : '1.3');
+        const clipId = `lin-clip-${uid}-${nodes.indexOf(n)}`;
+
+        const ports = [];
+        if (inLeft.has(n.id)) ports.push(`<circle cx="${p.x}" cy="${p.y + nodeH / 2}" r="${presentation ? 4.2 : 3.5}" fill="${pal.portFill}" stroke="${kPal.accent}" stroke-width="2" />`);
+        if (outRight.has(n.id)) ports.push(`<circle cx="${p.x + nodeW}" cy="${p.y + nodeH / 2}" r="${presentation ? 4.2 : 3.5}" fill="${kPal.accent}" stroke="${pal.portFill}" stroke-width="1.5" />`);
+        if (outBottom.has(n.id)) ports.push(`<circle cx="${p.x + nodeW / 2}" cy="${p.y + nodeH}" r="${presentation ? 4.2 : 3.5}" fill="${kPal.accent}" stroke="${pal.portFill}" stroke-width="1.5" />`);
+        if (inTop.has(n.id)) ports.push(`<circle cx="${p.x + nodeW / 2}" cy="${p.y}" r="${presentation ? 4.2 : 3.5}" fill="${pal.portFill}" stroke="${kPal.accent}" stroke-width="2" />`);
+        if (inRight.has(n.id)) ports.push(`<circle cx="${p.x + nodeW}" cy="${p.y + nodeH / 2}" r="${presentation ? 4.2 : 3.5}" fill="${pal.portFill}" stroke="${kPal.accent}" stroke-width="2" />`);
+
         return `
-          <g class="lineage-node ${clickable ? 'lineage-node-clickable' : ''}" ${clickable ? `data-impact-path="${this.escapeHtml(n.fullPath)}" role="button" tabindex="0"` : ''}>
-            <title>${this.escapeHtml(n.fullPath || n.label)}${clickable ? ' — Click to view impact across documents' : ''}</title>
-            <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="10" fill="${tint}" stroke="${accent}" stroke-width="1.6" />
-            <rect x="${p.x}" y="${p.y}" width="6" height="${nodeH}" rx="3" fill="${accent}" />
-            <text x="${p.x + 15}" y="${p.y + 16}" font-size="9" font-weight="700" fill="${accent}" letter-spacing="0.5">${labelForKind(n.kind)}</text>
-            <text x="${p.x + 15}" y="${p.y + 33}" font-size="12.5" font-weight="700" fill="#1E293B">${titleTxt}</text>
-            <text x="${p.x + 15}" y="${p.y + 47}" font-size="10" fill="#64748B">${subTxt}</text>
+          <g class="lineage-node ${presentation ? 'ps-lineage-node' : ''} ${clickable ? 'lineage-node-clickable' : ''} ${isSelected ? 'is-selected' : ''}" data-node-id="${this.escapeHtml(n.id)}" ${n.fullPath ? `data-impact-path="${this.escapeHtml(n.fullPath)}"` : ''} role="button" tabindex="0" opacity="${opacity}" style="transition: opacity 0.18s ease;">
+            <title>${this.escapeHtml(n.fullPath || n.label)}${presentation ? ' — Click to focus upstream & downstream path' : (n.fullPath ? ' — Click to view impact across documents' : '')}</title>
+            <clipPath id="${clipId}"><rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="12" /></clipPath>
+            <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="12" fill="${pal.cardBg}" stroke="${strokeAttr}" stroke-width="${strokeW}" filter="${filterAttr}" />
+            <rect x="${p.x}" y="${p.y}" width="5.5" height="${nodeH}" fill="${kPal.accent}" clip-path="url(#${clipId})" />
+            <rect x="${p.x + 14}" y="${badgeY}" width="${badgeW}" height="${presentation ? 17 : 15}" rx="8" fill="${kPal.soft}" />
+            <circle cx="${p.x + 22}" cy="${badgeY + (presentation ? 8.5 : 7.5)}" r="2.7" fill="${kPal.accent}" />
+            <text x="${p.x + 29}" y="${badgeY + (presentation ? 11.8 : 10.6)}" font-size="${presentation ? '8.5' : '8'}" font-weight="800" fill="${kPal.text}" letter-spacing="0.06em" font-family="Inter, system-ui, -apple-system, sans-serif">${badgeTxt}</text>
+            <text x="${p.x + 15}" y="${titleY}" font-size="${presentation ? '13.5' : '12.5'}" font-weight="700" fill="${pal.titleText}" font-family="Inter, system-ui, -apple-system, sans-serif">${titleTxt}</text>
+            <text x="${p.x + 15}" y="${subY}" font-size="${presentation ? '10.5' : '9.8'}" fill="${pal.subText}" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace">${subTxt}</text>
+            ${ports.join('')}
           </g>
         `;
       }).join('');
@@ -578,13 +943,23 @@
       const w = Math.round(baseW * zoom);
       const h = Math.round(baseH * zoom);
       return `
-        <svg class="lineage-svg" viewBox="0 0 ${baseW} ${baseH}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">
+        <svg class="lineage-svg ${presentation ? 'is-presentation' : ''}" viewBox="0 0 ${baseW} ${baseH}" data-base-w="${baseW}" data-base-h="${baseH}" width="${w}" height="${h}" xmlns="http://www.w3.org/2000/svg">
           <defs>
-            <marker id="lineage-arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-              <path d="M 0 0 L 10 5 L 0 10 z" fill="#818CF8" />
+            <marker id="${arrowId}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+              <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="${pal.edge}" />
             </marker>
+            <marker id="${arrowFocusId}" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+              <path d="M 0 1 L 9 5 L 0 9 z" fill="${pal.edgeFocus}" />
+            </marker>
+            <filter id="${shadowId}" x="-12%" y="-18%" width="124%" height="148%">
+              <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#0F172A" flood-opacity="${pal.shadowOpacity}" />
+            </filter>
+            <filter id="${glowId}" x="-18%" y="-24%" width="136%" height="160%">
+              <feDropShadow dx="0" dy="0" stdDeviation="5" flood-color="${isDark ? '#818CF8' : '#5B5CE6'}" flood-opacity="${isDark ? '0.65' : '0.45'}" />
+            </filter>
           </defs>
-          ${edgePaths}
+          ${laneEls}
+          ${edgeEls}
           ${nodeEls}
         </svg>
       `;
@@ -1714,7 +2089,6 @@
       } catch (e) {}
       this.showToast('Custom template deleted', 'info');
       if (this.currentView === 'dashboard') this.renderDashboard(document.getElementById('main-content-view'));
-      else if (this.currentView === 'templates') this.renderTemplates(document.getElementById('main-content-view'));
       return true;
     },
 
