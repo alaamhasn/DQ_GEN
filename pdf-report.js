@@ -284,6 +284,17 @@
       const coverCardBg = isDarkCover ? [30, 41, 59] : cardBgSlate;
       const coverBorderColor = isDarkCover ? [51, 65, 85] : borderSlate;
 
+      const measureLogoWidth = (logoData, maxH, maxW) => {
+        if (!logoData || typeof logoData !== 'string' || !logoData.startsWith('data:image/')) return 20;
+        try {
+          const props = pdf.getImageProperties(logoData);
+          if (props && props.width > 0 && props.height > 0) {
+            return Math.min(maxW || 240, maxH * (props.width / props.height));
+          }
+        } catch (_) {}
+        return maxH;
+      };
+
       const drawCustomLogo = (logoData, lx, ly, maxH, maxW) => {
         if (!logoData || typeof logoData !== 'string' || !logoData.startsWith('data:image/')) return 0;
         try {
@@ -603,23 +614,31 @@
         const gapLogoTitle = 22;
         const gapTitleRule = 16;
         const ruleH = 3;
-        const totalBlockH = cLogoH + gapLogoTitle + cTitleBlockH + gapTitleRule + ruleH + cDescBlockH;
-        let cy = Math.max(margin + 24, (pageHeight - totalBlockH) / 2);
+        // 1. Logo (respects logoPosition on Centered Clean cover!)
+        const cLogoPos = pdfBrand.logoPosition || 'hero';
+        const cLogoW = hasCustomLogo ? measureLogoWidth(pdfBrand.logoDataUrl, cLogoH, 240) : 20;
+        const cTopLogoH = pdfBrand.logoSize === 'lg' ? 42 : (pdfBrand.logoSize === 'sm' ? 22 : 30);
+        const cTopLogoW = hasCustomLogo ? measureLogoWidth(pdfBrand.logoDataUrl, cTopLogoH, 160) : 20;
+        const totalBlockH = (cLogoPos === 'hero' ? (cLogoH + gapLogoTitle) : 0) + cTitleBlockH + gapTitleRule + ruleH + cDescBlockH;
+        let cy = Math.max(margin + (cLogoPos === 'hero' ? 24 : cTopLogoH + 34), (pageHeight - totalBlockH) / 2);
 
-        // 1. Centered Logo
-        if (hasCustomLogo) {
-          let lw = cLogoH;
-          try {
-            const props = pdf.getImageProperties(pdfBrand.logoDataUrl);
-            if (props && props.width > 0 && props.height > 0) {
-              lw = Math.min(240, cLogoH * (props.width / props.height));
-            }
-          } catch (_) {}
-          drawCustomLogo(pdfBrand.logoDataUrl, (pageWidth - lw) / 2, cy, cLogoH, 240);
+        if (cLogoPos !== 'hero') {
+          const tx = cLogoPos === 'top-right'
+            ? (pageWidth - margin - cTopLogoW)
+            : (cLogoPos === 'top-center' ? (pageWidth - cTopLogoW) / 2 : margin);
+          if (hasCustomLogo) {
+            drawCustomLogo(pdfBrand.logoDataUrl, tx, margin, cTopLogoH, 160);
+          } else {
+            drawBrandLogoBars(tx, margin);
+          }
         } else {
-          drawBrandLogoBars(pageWidth / 2 - 10, cy + Math.max(0, (cLogoH - 24) / 2));
+          if (hasCustomLogo) {
+            drawCustomLogo(pdfBrand.logoDataUrl, (pageWidth - cLogoW) / 2, cy, cLogoH, 240);
+          } else {
+            drawBrandLogoBars(pageWidth / 2 - 10, cy + Math.max(0, (cLogoH - 24) / 2));
+          }
+          cy += cLogoH + gapLogoTitle;
         }
-        cy += cLogoH + gapLogoTitle;
 
         // 2. Centered Header / Title
         pdf.setFont(coverFont, 'bold');
@@ -662,15 +681,29 @@
           pdf.rect(railW - 5, 0, 5, pageHeight, 'F');
 
           let ry = 44;
-          if (hasCustomLogo) {
-            drawCustomLogo(pdfBrand.logoDataUrl, 22, ry, Math.min(44, logoMaxH + 8), railW - 44);
-            ry += Math.min(44, logoMaxH + 8) + 16;
-          } else {
-            pdf.setFillColor(255, 255, 255);
-            pdf.roundedRect(22, ry + 8, 6, 16, 2, 2, 'F');
-            pdf.roundedRect(31, ry, 6, 24, 2, 2, 'F');
-            pdf.roundedRect(40, ry + 5, 6, 19, 2, 2, 'F');
-            ry += 40;
+          const sLogoPos = pdfBrand.logoPosition || 'top-left';
+          if (sLogoPos === 'top-left' || sLogoPos === 'top-center') {
+            const rlH = Math.min(44, logoMaxH + 8);
+            const rlW = hasCustomLogo ? measureLogoWidth(pdfBrand.logoDataUrl, rlH, railW - 44) : 24;
+            const rlx = sLogoPos === 'top-center' ? (railW - rlW) / 2 : 22;
+            if (hasCustomLogo) {
+              drawCustomLogo(pdfBrand.logoDataUrl, rlx, ry, rlH, railW - 44);
+              ry += rlH + 16;
+            } else {
+              pdf.setFillColor(255, 255, 255);
+              pdf.roundedRect(rlx, ry + 8, 6, 16, 2, 2, 'F');
+              pdf.roundedRect(rlx + 9, ry, 6, 24, 2, 2, 'F');
+              pdf.roundedRect(rlx + 18, ry + 5, 6, 19, 2, 2, 'F');
+              ry += 40;
+            }
+          } else if (sLogoPos === 'top-right') {
+            const trH = Math.min(34, logoMaxH);
+            const trW = hasCustomLogo ? measureLogoWidth(pdfBrand.logoDataUrl, trH, 110) : 20;
+            if (hasCustomLogo) {
+              drawCustomLogo(pdfBrand.logoDataUrl, pageWidth - margin - trW, 24, trH, 110);
+            } else {
+              drawBrandLogoBars(pageWidth - margin - 20, 24);
+            }
           }
           pdf.setFont(coverFont, 'bold');
           pdf.setFontSize(13);
@@ -733,7 +766,8 @@
 
           if (logoPos === 'top-center') {
             if (hasCustomLogo) {
-              drawCustomLogo(pdfBrand.logoDataUrl, pageWidth / 2 - 40, 12, logoMaxH, 80);
+              const lw = measureLogoWidth(pdfBrand.logoDataUrl, logoMaxH, 120);
+              drawCustomLogo(pdfBrand.logoDataUrl, (pageWidth - lw) / 2, 12, logoMaxH, 120);
             } else {
               drawBrandLogoBars(pageWidth / 2 - 10, 14);
             }
@@ -747,16 +781,15 @@
             pdf.text(wsBrandSub, pageWidth / 2, 18 + logoMaxH + 19, { align: 'center' });
             y = 18 + logoMaxH + 28;
           } else {
-            let brandX = margin + 26;
+            let brandX = margin;
             if (logoPos === 'top-left') {
               if (hasCustomLogo) {
                 const lw = drawCustomLogo(pdfBrand.logoDataUrl, margin, 16, logoMaxH, 88);
                 brandX = margin + Math.max(24, lw + 8);
               } else {
                 drawBrandLogoBars(margin, 20);
+                brandX = margin + 26;
               }
-            } else if (logoPos === 'hero') {
-              brandX = margin;
             }
             pdf.setFont(coverFont, 'bold');
             pdf.setFontSize(10);
@@ -771,7 +804,8 @@
             let rightEdge = pageWidth - margin;
             if (logoPos === 'top-right') {
               if (hasCustomLogo) {
-                const lw = drawCustomLogo(pdfBrand.logoDataUrl, rightEdge - 72, 16, logoMaxH, 72);
+                const lw = measureLogoWidth(pdfBrand.logoDataUrl, logoMaxH, 88);
+                drawCustomLogo(pdfBrand.logoDataUrl, rightEdge - lw, 16, logoMaxH, 88);
                 rightEdge -= (lw + 10);
               } else {
                 drawBrandLogoBars(rightEdge - 22, 20);

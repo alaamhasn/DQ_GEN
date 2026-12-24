@@ -3138,22 +3138,38 @@
         const cDescLineH = 15;
         const cDescBlockH = cDescLines.length > 0 ? (18 + cDescLines.length * cDescLineH) : 0;
 
-        const totalBlockH = cLogoH + 22 + cTitleBlockH + 16 + 3 + cDescBlockH;
-        let cy = Math.max(margin + 24, (pageHeight - totalBlockH) / 2);
-
-        if (brkHasCustomLogo) {
-          let lw = cLogoH;
+        const cLogoPos = pdfBrand.logoPosition || 'hero';
+        const cTopLogoH = pdfBrand.logoSize === 'lg' ? 42 : (pdfBrand.logoSize === 'sm' ? 22 : 30);
+        const measureBrkLogoW = (maxH, maxW) => {
+          if (!brkHasCustomLogo) return 20;
           try {
-            const props = pdf.getImageProperties(pdfBrand.logoDataUrl);
-            if (props && props.width > 0 && props.height > 0) {
-              lw = Math.min(240, cLogoH * (props.width / props.height));
-            }
+            const p = pdf.getImageProperties(pdfBrand.logoDataUrl);
+            if (p && p.width > 0 && p.height > 0) return Math.min(maxW || 240, maxH * (p.width / p.height));
           } catch (_) {}
-          drawBrkLogo((pageWidth - lw) / 2, cy, cLogoH, 240);
+          return maxH;
+        };
+        const totalBlockH = (cLogoPos === 'hero' ? (cLogoH + 22) : 0) + cTitleBlockH + 16 + 3 + cDescBlockH;
+        let cy = Math.max(margin + (cLogoPos === 'hero' ? 24 : cTopLogoH + 34), (pageHeight - totalBlockH) / 2);
+
+        if (cLogoPos !== 'hero') {
+          const cTopW = measureBrkLogoW(cTopLogoH, 160);
+          const tx = cLogoPos === 'top-right'
+            ? (pageWidth - margin - cTopW)
+            : (cLogoPos === 'top-center' ? (pageWidth - cTopW) / 2 : margin);
+          if (brkHasCustomLogo) {
+            drawBrkLogo(tx, margin, cTopLogoH, 160);
+          } else {
+            drawBrandLogoBars(tx, margin);
+          }
         } else {
-          drawBrandLogoBars(pageWidth / 2 - 10, cy + Math.max(0, (cLogoH - 24) / 2));
+          if (brkHasCustomLogo) {
+            const lw = measureBrkLogoW(cLogoH, 240);
+            drawBrkLogo((pageWidth - lw) / 2, cy, cLogoH, 240);
+          } else {
+            drawBrandLogoBars(pageWidth / 2 - 10, cy + Math.max(0, (cLogoH - 24) / 2));
+          }
+          cy += cLogoH + 22;
         }
-        cy += cLogoH + 22;
 
         pdf.setFont(brkFont, 'bold');
         pdf.setFontSize(cTitleSz);
@@ -3183,44 +3199,82 @@
         y = margin + 18;
       } else {
       if (pdfBrand.showTopHeaderBar !== false) {
-        let bx = brkLeft + 26;
-        if (pdfBrand.logoPosition === 'top-left' && brkHasCustomLogo) {
-          const lw = drawBrkLogo(brkLeft, 16, brkLogoMaxH, 84);
-          bx = brkLeft + Math.max(24, lw + 8);
-        } else if (pdfBrand.logoPosition === 'top-center' && brkHasCustomLogo) {
-          drawBrkLogo(pageWidth / 2 - 36, 12, brkLogoMaxH, 72);
-          bx = brkLeft;
+        const bLogoPos = pdfBrand.logoPosition || 'top-left';
+        const measureHdrLogoW = (maxH, maxW) => {
+          if (!brkHasCustomLogo) return 22;
+          try {
+            const p = pdf.getImageProperties(pdfBrand.logoDataUrl);
+            if (p && p.width > 0 && p.height > 0) return Math.min(maxW || 120, maxH * (p.width / p.height));
+          } catch (_) {}
+          return maxH;
+        };
+
+        if (bLogoPos === 'top-center') {
+          if (brkHasCustomLogo) {
+            const lw = measureHdrLogoW(brkLogoMaxH, 120);
+            drawBrkLogo((pageWidth - lw) / 2, 12, brkLogoMaxH, 120);
+          } else {
+            drawBrandLogoBars(pageWidth / 2 - 10, 14);
+          }
+          pdf.setFont(brkFont, 'bold');
+          pdf.setFontSize(10.5);
+          pdf.setTextColor(brkHdrInk[0], brkHdrInk[1], brkHdrInk[2]);
+          pdf.text(wsName, pageWidth / 2, 18 + brkLogoMaxH + 10, { align: 'center' });
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(6.8);
+          pdf.setTextColor(brkHdrMuted[0], brkHdrMuted[1], brkHdrMuted[2]);
+          pdf.text(wsSub, pageWidth / 2, 18 + brkLogoMaxH + 19, { align: 'center' });
+          const hdrLineY = 18 + brkLogoMaxH + 26;
+          pdf.setDrawColor(brkIsBoldBanner ? 255 : (brkIsDarkCover ? 51 : 238), brkIsBoldBanner ? 255 : (brkIsDarkCover ? 65 : 240), brkIsBoldBanner ? 255 : (brkIsDarkCover ? 85 : 246));
+          pdf.setLineWidth(0.8);
+          pdf.line(brkLeft, hdrLineY, pageWidth - margin, hdrLineY);
+          y = hdrLineY + 16;
         } else {
-          drawBrandLogoBars(brkLeft, 20);
+          let bx = brkLeft;
+          if (bLogoPos === 'top-left') {
+            if (brkHasCustomLogo) {
+              const lw = drawBrkLogo(brkLeft, 16, brkLogoMaxH, 84);
+              bx = brkLeft + Math.max(24, lw + 8);
+            } else {
+              drawBrandLogoBars(brkLeft, 20);
+              bx = brkLeft + 26;
+            }
+          }
+
+          pdf.setFont(brkFont, 'bold');
+          pdf.setFontSize(10.5);
+          pdf.setTextColor(brkHdrInk[0], brkHdrInk[1], brkHdrInk[2]);
+          pdf.text(pdf.splitTextToSize(wsName, 120)[0] || wsName, bx, 31);
+          pdf.setFont('helvetica', 'normal');
+          pdf.setFontSize(6.8);
+          pdf.setTextColor(brkHdrMuted[0], brkHdrMuted[1], brkHdrMuted[2]);
+          pdf.text(pdf.splitTextToSize(wsSub, 120)[0] || wsSub, bx, 40.5);
+
+          let rightEdge = pageWidth - margin;
+          if (bLogoPos === 'top-right') {
+            if (brkHasCustomLogo) {
+              const lw = measureHdrLogoW(brkLogoMaxH, 84);
+              drawBrkLogo(rightEdge - lw, 16, brkLogoMaxH, 84);
+              rightEdge -= (lw + 10);
+            } else {
+              drawBrandLogoBars(rightEdge - 22, 20);
+              rightEdge -= 30;
+            }
+          }
+          const rightBadgeText = pdfBrand.classificationBadge
+            ? pdfBrand.classificationBadge.toUpperCase()
+            : (hasBlock('analytics') ? `v${brk.version || '1.0'}  |  ${stats.totalItems} items` : `v${brk.version || '1.0'}  |  ${brk.status || 'Active'}`);
+          pdf.setFont('helvetica', 'bold');
+          pdf.setFontSize(7.2);
+          const rbW = pdf.getTextWidth(rightBadgeText) + 23;
+          drawPillBadge(rightEdge - rbW, 25, rightBadgeText, brkIsBoldBanner ? [255, 255, 255] : [236, 253, 245], brkIsBoldBanner ? primaryRgb : [4, 120, 87], brkIsBoldBanner ? null : [16, 185, 129], 7.2);
+
+          const hdrLineY = Math.max(54, 18 + (bLogoPos === 'top-left' || bLogoPos === 'top-right' ? brkLogoMaxH : 28) + 8);
+          pdf.setDrawColor(brkIsBoldBanner ? 255 : (brkIsDarkCover ? 51 : 238), brkIsBoldBanner ? 255 : (brkIsDarkCover ? 65 : 240), brkIsBoldBanner ? 255 : (brkIsDarkCover ? 85 : 246));
+          pdf.setLineWidth(0.8);
+          pdf.line(brkLeft, hdrLineY, pageWidth - margin, hdrLineY);
+          y = hdrLineY + 16;
         }
-
-        pdf.setFont(brkFont, 'bold');
-        pdf.setFontSize(10.5);
-        pdf.setTextColor(brkHdrInk[0], brkHdrInk[1], brkHdrInk[2]);
-        pdf.text(pdf.splitTextToSize(wsName, 120)[0] || wsName, bx, 31);
-        pdf.setFont('helvetica', 'normal');
-        pdf.setFontSize(6.8);
-        pdf.setTextColor(brkHdrMuted[0], brkHdrMuted[1], brkHdrMuted[2]);
-        pdf.text(pdf.splitTextToSize(wsSub, 120)[0] || wsSub, bx, 40.5);
-
-        let rightEdge = pageWidth - margin;
-        if (pdfBrand.logoPosition === 'top-right' && brkHasCustomLogo) {
-          const lw = drawBrkLogo(rightEdge - 72, 16, brkLogoMaxH, 72);
-          rightEdge -= (lw + 10);
-        }
-        const rightBadgeText = pdfBrand.classificationBadge
-          ? pdfBrand.classificationBadge.toUpperCase()
-          : (hasBlock('analytics') ? `v${brk.version || '1.0'}  |  ${stats.totalItems} items` : `v${brk.version || '1.0'}  |  ${brk.status || 'Active'}`);
-        pdf.setFont('helvetica', 'bold');
-        pdf.setFontSize(7.2);
-        const rbW = pdf.getTextWidth(rightBadgeText) + 23;
-        drawPillBadge(rightEdge - rbW, 25, rightBadgeText, brkIsBoldBanner ? [255, 255, 255] : [236, 253, 245], brkIsBoldBanner ? primaryRgb : [4, 120, 87], brkIsBoldBanner ? null : [16, 185, 129], 7.2);
-
-        const hdrLineY = Math.max(54, 18 + (brkHasCustomLogo && pdfBrand.logoPosition !== 'hero' ? brkLogoMaxH : 28) + 8);
-        pdf.setDrawColor(brkIsBoldBanner ? 255 : (brkIsDarkCover ? 51 : 238), brkIsBoldBanner ? 255 : (brkIsDarkCover ? 65 : 240), brkIsBoldBanner ? 255 : (brkIsDarkCover ? 85 : 246));
-        pdf.setLineWidth(0.8);
-        pdf.line(brkLeft, hdrLineY, pageWidth - margin, hdrLineY);
-        y = hdrLineY + 16;
       } else {
         y = 36;
       }

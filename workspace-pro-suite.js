@@ -1371,17 +1371,22 @@
         : '';
 
       if (isCenteredMinimal) {
+        const logoPos = c.logoPosition || 'hero';
         const desc = this.escapeHtml(c.coverSubtitleOverride || 'Comprehensive technical specification, target tables, and governance overview.');
         const centeredLogoSize = c.logoSize === 'lg' ? 30 : (c.logoSize === 'sm' ? 16 : 22);
         const centeredLogoHtml = c.logoDataUrl
           ? `<img src="${c.logoDataUrl}" alt="Logo" class="pdf-mini-centered-logo" style="max-height:${centeredLogoSize}px;max-width:${centeredLogoSize * 3.2}px;">`
           : `<div class="pdf-mini-centered-bars" style="--pdf-accent:${accent};--pdf-secondary:${secondary};"><span style="height:${Math.round(centeredLogoSize * 0.55)}px;background:${accent};"></span><span style="height:${centeredLogoSize}px;background:${secondary};"></span><span style="height:${Math.round(centeredLogoSize * 0.78)}px;background:${accent};"></span></div>`;
+        const topLogoRowHtml = logoPos !== 'hero'
+          ? `<div class="pdf-mini-centered-logo-row logo-${this.escapeHtml(logoPos)}">${centeredLogoHtml}</div>`
+          : '';
         return `
           <div class="pdf-mini-cover is-centered-minimal ${borderClass}" style="--pdf-accent:${accent};--pdf-secondary:${secondary};background:${bg};color:${textCol};font-family:${fontCss};">
             ${bgImgHtml}
             ${wm}
+            ${topLogoRowHtml}
             <div class="pdf-mini-centered-stack">
-              ${centeredLogoHtml}
+              ${logoPos === 'hero' ? `<div class="pdf-mini-hero-logo">${centeredLogoHtml}</div>` : ''}
               <div class="pdf-mini-centered-title ${scaleClass}" style="color:${textCol};">${title}</div>
               <div class="pdf-mini-centered-rule" style="background:${accent};"></div>
               <div class="pdf-mini-centered-desc" style="color:${mutedCol};">${desc}</div>
@@ -1391,16 +1396,20 @@
         `;
       }
 
+      const logoPos = c.logoPosition || 'top-left';
       const headerContent = c.showTopHeaderBar !== false ? `
-        <div class="pdf-mini-top logo-${this.escapeHtml(c.logoPosition || 'top-left')}" style="${isBoldBanner ? 'color:#fff;border-bottom-color:rgba(255,255,255,0.22);' : `color:${textCol};border-bottom-color:${isDark ? 'rgba(255,255,255,0.14)' : '#e2e8f0'};`}">
+        <div class="pdf-mini-top logo-${this.escapeHtml(logoPos)}" style="${isBoldBanner ? 'color:#fff;border-bottom-color:rgba(255,255,255,0.22);' : `color:${textCol};border-bottom-color:${isDark ? 'rgba(255,255,255,0.14)' : '#e2e8f0'};`}">
           <div class="pdf-mini-brand-lockup">
-            ${c.logoPosition !== 'hero' ? logoHtml : ''}
+            ${logoPos === 'top-left' || logoPos === 'top-center' ? logoHtml : ''}
             <div style="display:flex;flex-direction:column;line-height:1.1;">
               <span style="font-weight:800;">${brand}</span>
               <span style="font-size:6px;opacity:0.75;font-weight:500;">${brandSub}</span>
             </div>
           </div>
-          ${classification ? `<span class="pdf-mini-class-badge" style="background:${isBoldBanner ? 'rgba(255,255,255,0.22)' : accent};color:#fff;">${classification}</span>` : ''}
+          <div class="pdf-mini-top-right-slot">
+            ${classification ? `<span class="pdf-mini-class-badge" style="background:${isBoldBanner ? 'rgba(255,255,255,0.22)' : accent};color:#fff;">${classification}</span>` : ''}
+            ${logoPos === 'top-right' ? logoHtml : ''}
+          </div>
         </div>
       ` : '';
 
@@ -1411,8 +1420,8 @@
 
       const heroTitleBlock = `
         <div class="pdf-mini-hero ${alignClass} ${scaleClass}" style="${isBoldBanner ? 'color:#fff;' : `color:${textCol};`}">
-          ${c.logoPosition === 'hero' ? `<div style="margin-bottom:4px;">${logoHtml}</div>` : ''}
-          ${c.showHeroIcon !== false && !isBoldBanner && c.logoPosition !== 'hero' ? `<span class="pdf-mini-icon-tile" style="background:${isDark ? 'rgba(255,255,255,0.1)' : '#eef0fe'};border-color:${accent};"></span>` : ''}
+          ${logoPos === 'hero' ? `<div class="pdf-mini-hero-logo" style="margin-bottom:4px;">${logoHtml}</div>` : ''}
+          ${c.showHeroIcon !== false && !isBoldBanner && logoPos !== 'hero' ? `<span class="pdf-mini-icon-tile" style="background:${isDark ? 'rgba(255,255,255,0.1)' : '#eef0fe'};border-color:${accent};"></span>` : ''}
           <div class="pdf-mini-kicker" style="color:${isBoldBanner ? 'rgba(255,255,255,0.88)' : accent};">${kicker}</div>
           <div class="pdf-mini-title" style="color:${isBoldBanner ? '#fff' : textCol};">${title}</div>
           ${subtitle ? `<div class="pdf-mini-sub" style="color:${isBoldBanner ? 'rgba(255,255,255,0.85)' : mutedCol};">${subtitle}</div>` : ''}
@@ -1429,13 +1438,19 @@
       `;
 
       if (isSplitHero) {
+        const railLogoHtml = (logoPos === 'top-left' || logoPos === 'top-center')
+          ? `<div class="pdf-mini-rail-logo logo-${this.escapeHtml(logoPos)}">${logoHtml}</div>`
+          : '';
+        const splitTopRightLogo = logoPos === 'top-right'
+          ? `<div class="pdf-mini-split-top-logo">${logoHtml}</div>`
+          : '';
         return `
           <div class="pdf-mini-cover is-split-hero ${borderClass}" style="--pdf-accent:${accent};--pdf-secondary:${secondary};background:${bg};color:${textCol};font-family:${fontCss};">
             ${bgImgHtml}
             ${wm}
             <div class="pdf-mini-split-grid">
               <div class="pdf-mini-rail" style="background:linear-gradient(180deg, ${accent}, ${secondary});">
-                <div>${logoHtml}</div>
+                ${railLogoHtml}
                 <div class="pdf-mini-rail-brand">${brand}</div>
                 <div class="pdf-mini-rail-sub">${brandSub}</div>
                 ${classification ? `<div class="pdf-mini-rail-pill">${classification}</div>` : ''}
@@ -1446,6 +1461,7 @@
                 </div>
               </div>
               <div class="pdf-mini-split-main">
+                ${splitTopRightLogo}
                 ${heroTitleBlock}
                 ${sectionsHtml}
                 ${c.showCoverFooter !== false ? `<div class="pdf-mini-footer" style="color:${mutedCol};border-top-color:${isDark ? 'rgba(255,255,255,0.14)' : '#e2e8f0'};"><span>${footer}</span><span>${c.showPageNumbers !== false ? 'P.1' : ''}</span></div>` : ''}

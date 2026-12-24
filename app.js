@@ -364,6 +364,9 @@
       if (!isDark) {
         if (b.backgroundColor) root.style.setProperty('--bg-color', b.backgroundColor);
         if (b.textColor) root.style.setProperty('--text-color', b.textColor);
+      } else {
+        root.style.removeProperty('--bg-color');
+        root.style.removeProperty('--text-color');
       }
       if (b.fontFamily) root.style.setProperty('--font-family', b.fontFamily);
 
@@ -10637,6 +10640,27 @@ WHERE order_id IS NULL
         if (doc.projectId && projectCounts[doc.projectId] !== undefined) projectCounts[doc.projectId]++;
         else projectCounts['__unassigned__'] = (projectCounts['__unassigned__'] || 0) + 1;
 
+        if (doc.dataSource && typeof doc.dataSource === 'object') {
+          if (Array.isArray(doc.dataSource.tableEntries)) {
+            doc.dataSource.tableEntries.forEach(s => {
+              if (typeof s === 'string') addTable(s, doc.id);
+              else if (s) {
+                const p = s.fullPath || [s.catalog || s.database, s.schema, s.table].map(v => String(v || '').trim()).filter(Boolean).join('.');
+                addTable(p, doc.id);
+              }
+            });
+          }
+          if (Array.isArray(doc.dataSource.tables)) {
+            const cat = String(doc.dataSource.catalog || doc.dataSource.database || '').trim();
+            const sch = String(doc.dataSource.schema || '').trim();
+            doc.dataSource.tables.forEach(t => {
+              const raw = String(t || '').trim();
+              if (!raw) return;
+              const p = raw.includes('.') ? raw : [cat, sch, raw].filter(Boolean).join('.');
+              addTable(p, doc.id);
+            });
+          }
+        }
         if (Array.isArray(doc.sources)) {
           doc.sources.forEach(s => {
             if (typeof s === 'string') addTable(s, doc.id);
